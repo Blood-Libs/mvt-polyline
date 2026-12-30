@@ -1,0 +1,522 @@
+/// Comprehensive tests for Mapbox Vector Tiles v2.1:
+/// - All 6 official MVT v2.1 §4.3.5 geometry command vectors (Point, MultiPoint, LineString,
+///   MultiLineString, Polygon, MultiPolygon with interior hole).
+/// - Strict geometry validation (invalid command ID, count == 0, ClosePath outside Polygon,
+///   unclosed ring, hole before shell, degenerate ring, i32 coordinate overflow).
+/// - Full Protobuf wire encode/decode (multi-layer, all 7 `MvtValue` types, `SecureMap` key/value
+///   deduplication, packed & unpacked `tags`/`geometry`, arbitrary field order, unknown fields).
+/// - RFC 7946 `tile_to_geojson` output verified by `std.json.Value.parse`.
+namespace mvt_polyline
+
+priv fn close_geo(a: f64, b: f64, eps: f64) -> bool {
+    let d: f64 = a - b
+    let ad: f64 = if d < 0.0 { -d } else { d }
+    ad <= eps
+}
+
+// ---------------------------------------------------------------------------
+// Official Mapbox Vector Tile v2.1 §4.3.5 Geometry Vectors
+// ---------------------------------------------------------------------------
+
+test "mvt_geom: official MVT v2.1 §4.3.5.1 Single Point & §4.3.5.2 MultiPoint" {
+    // §4.3.5.1 Single Point: (25, 17) <-> [9, 50, 34]
+    let sp_cmds: [u32; 3] = [9u32, 50u32, 34u32]
+    let sp_geom: MvtGeometry = decode_geometry(.Point, sp_cmds)?
+    assert sp_geom == .Points([PointI.new(25i32, 17i32)])
+    let sp_re: Vec<u32> = encode_geometry(sp_geom)?
+    assert sp_re.len() == 3u64
+    assert sp_re[0u64] == 9u32 && sp_re[1u64] == 50u32 && sp_re[2u64] == 34u32
+
+    // §4.3.5.2 MultiPoint: (5, 7), (3, 2) <-> [17, 10, 14, 3, 9]
+    let mp_cmds: [u32; 5] = [17u32, 10u32, 14u32, 3u32, 9u32]
+    let mp_geom: MvtGeometry = decode_geometry(.Point, mp_cmds)?
+    assert mp_geom == .Points([PointI.new(5i32, 7i32), PointI.new(3i32, 2i32)])
+    let mp_re: Vec<u32> = encode_geometry(mp_geom)?
+    assert mp_re == [17u32, 10u32, 14u32, 3u32, 9u32]
+}
+
+test "mvt_geom: official MVT v2.1 §4.3.5.3 Single LineString & §4.3.5.4 MultiLineString" {
+    // §4.3.5.3 Single LineString: (2, 2), (2, 10), (10, 10) <-> [9, 4, 4, 18, 0, 16, 16, 0]
+    let ls_cmds: [u32; 8] = [9u32, 4u32, 4u32, 18u32, 0u32, 16u32, 16u32, 0u32]
+    let ls_geom: MvtGeometry = decode_geometry(.LineString, ls_cmds)?
+    assert ls_geom == .LineStrings([[PointI.new(2i32, 2i32), PointI.new(2i32, 10i32), PointI.new(10i32, 10i32)]])
+    assert encode_geometry(ls_geom)? == [9u32, 4u32, 4u32, 18u32, 0u32, 16u32, 16u32, 0u32]
+
+    // §4.3.5.4 MultiLineString: [(2,2),(2,10),(10,10)], [(1,1),(3,5)]
+    let mls_cmds: [u32; 14] = [9u32, 4u32, 4u32, 18u32, 0u32, 16u32, 16u32, 0u32, 9u32, 17u32, 17u32, 10u32, 4u32, 8u32]
+    let mls_geom: MvtGeometry = decode_geometry(.LineString, mls_cmds)?
+    assert mls_geom == .LineStrings([
+        [PointI.new(2i32, 2i32), PointI.new(2i32, 10i32), PointI.new(10i32, 10i32)],
+        [PointI.new(1i32, 1i32), PointI.new(3i32, 5i32)],
+    ])
+    assert encode_geometry(mls_geom)? == [9u32, 4u32, 4u32, 18u32, 0u32, 16u32, 16u32, 0u32, 9u32, 17u32, 17u32, 10u32, 4u32, 8u32]
+}
+
+test "mvt_geom: official MVT v2.1 §4.3.5.5 Single Polygon & §4.3.5.6 MultiPolygon with interior hole" {
+    // §4.3.5.5 Single Polygon: (3, 6), (8, 12), (20, 34) <-> [9, 6, 12, 18, 10, 12, 24, 44, 15]
+    let p1_cmds: [u32; 9] = [9u32, 6u32, 12u32, 18u32, 10u32, 12u32, 24u32, 44u32, 15u32]
+    let p1_geom: MvtGeometry = decode_geometry(.Polygon, p1_cmds)?
+    let p1_want: MvtGeometry = .Polygons([
+        PolygonI {
+            exterior: [PointI.new(3i32, 6i32), PointI.new(8i32, 12i32), PointI.new(20i32, 34i32)],
+            interiors: [],
+        },
+    ])
+    assert p1_geom == p1_want
+    assert encode_geometry(p1_geom)? == [9u32, 6u32, 12u32, 18u32, 10u32, 12u32, 24u32, 44u32, 15u32]
+
+    // §4.3.5.6 MultiPolygon (two exteriors + one CCW interior hole on the second polygon):
+    // Crucially verifies that ClosePath does NOT reset cursor `(cx, cy)`!
+    let mp_cmds: [u32; 33] = [
+        9u32, 0u32, 0u32, 26u32, 20u32, 0u32, 0u32, 20u32, 19u32, 0u32, 15u32,
+        9u32, 22u32, 2u32, 26u32, 18u32, 0u32, 0u32, 18u32, 17u32, 0u32, 15u32,
+        9u32, 4u32, 13u32, 26u32, 0u32, 8u32, 8u32, 0u32, 0u32, 7u32, 15u32,
+    ]
+    let mp_geom: MvtGeometry = decode_geometry(.Polygon, mp_cmds)?
+    let mp_want: MvtGeometry = .Polygons([
+        PolygonI {
+            exterior: [PointI.new(0i32, 0i32), PointI.new(10i32, 0i32), PointI.new(10i32, 10i32), PointI.new(0i32, 10i32)],
+            interiors: [],
+        },
+        PolygonI {
+            exterior: [PointI.new(11i32, 11i32), PointI.new(20i32, 11i32), PointI.new(20i32, 20i32), PointI.new(11i32, 20i32)],
+            interiors: [
+                [PointI.new(13i32, 13i32), PointI.new(13i32, 17i32), PointI.new(17i32, 17i32), PointI.new(17i32, 13i32)],
+            ],
+        },
+    ])
+    assert mp_geom == mp_want
+    // Re-encoding reproduces the exact 33-integer official MVT v2.1 byte sequence
+    let mp_re: Vec<u32> = encode_geometry(mp_geom)?
+    assert mp_re.len() == 33u64
+    for i in 0u64..33u64 {
+        assert mp_re[i] == mp_cmds[i]
+    }
+}
+
+test "mvt_geom: Shoelace 128-bit winding classification & strict command validation" {
+    // Huge coordinates near i32 limits must never overflow Shoelace signed area
+    let huge_cw: [PointI; 4] = [
+        PointI.new(-1_000_000_000i32, -1_000_000_000i32),
+        PointI.new(1_000_000_000i32, -1_000_000_000i32),
+        PointI.new(1_000_000_000i32, 1_000_000_000i32),
+        PointI.new(-1_000_000_000i32, 1_000_000_000i32),
+    ]
+    assert ring_winding_sign(huge_cw) == 1i8
+    let huge_ccw: [PointI; 4] = [
+        PointI.new(-1_000_000_000i32, -1_000_000_000i32),
+        PointI.new(-1_000_000_000i32, 1_000_000_000i32),
+        PointI.new(1_000_000_000i32, 1_000_000_000i32),
+        PointI.new(1_000_000_000i32, -1_000_000_000i32),
+    ]
+    assert ring_winding_sign(huge_ccw) == -1i8
+    // Collinear ring has 0 area
+    let collin: [PointI; 3] = [PointI.new(0i32, 0i32), PointI.new(5i32, 5i32), PointI.new(10i32, 10i32)]
+    assert ring_winding_sign(collin) == 0i8
+
+    // ZigZag 32 & 64 boundary values
+    assert zigzag_decode_i32(zigzag_encode_i32(0i32)) == 0i32
+    assert zigzag_decode_i32(zigzag_encode_i32(-1i32)) == -1i32
+    assert zigzag_decode_i32(zigzag_encode_i32(std.i32.MAX)) == std.i32.MAX
+    assert zigzag_decode_i32(zigzag_encode_i32(std.i32.MIN)) == std.i32.MIN
+    assert zigzag_decode_i64(zigzag_encode_i64(std.i64.MAX)) == std.i64.MAX
+    assert zigzag_decode_i64(zigzag_encode_i64(std.i64.MIN)) == std.i64.MIN
+
+    // Reject count == 0
+    assert (try decode_geometry(.Point, [1u32])) == .Err(.EmptyCommandCount { id: 1u8, at: 0u64 })
+    // Reject unknown command ID (id = 3, count = 1 -> 11)
+    assert (try decode_geometry(.Point, [11u32, 0u32, 0u32])) == .Err(.InvalidCommand { id: 3u8, count: 1u32, at: 0u64 })
+    // Reject ClosePath in Point and LineString
+    assert (try decode_geometry(.Point, [15u32])) == .Err(.UnexpectedCommand { id: 7u8, geom_type: .Point, at: 0u64 })
+    assert (try decode_geometry(.LineString, [9u32, 0u32, 0u32, 10u32, 2u32, 2u32, 15u32]))
+        == .Err(.UnexpectedCommand { id: 7u8, geom_type: .LineString, at: 6u64 })
+    // Reject unclosed polygon ring
+    assert (try decode_geometry(.Polygon, [9u32, 0u32, 0u32, 18u32, 10u32, 0u32, 0u32, 10u32]))
+        == .Err(.UnclosedPolygonRing { at: 0u64 })
+    // Reject interior (CCW) ring before any exterior (CW) ring
+    let hole_first: [u32; 11] = [9u32, 0u32, 0u32, 26u32, 0u32, 20u32, 20u32, 0u32, 0u32, 19u32, 15u32]
+    assert (try decode_geometry(.Polygon, hole_first)) == .Err(.InvalidPolygonRing { at: 0u64 })
+    // Reject i32 cursor overflow: MoveTo(2) to (+MAX, 0) then (+1, 0)
+    let ovf: [u32; 5] = [17u32, zigzag_encode_i32(std.i32.MAX), 0u32, zigzag_encode_i32(1i32), 0u32]
+    assert (try decode_geometry(.Point, ovf)) == .Err(.CoordinateOverflow { at: 3u64 })
+}
+
+// ---------------------------------------------------------------------------
+// Full MVT v2.1 Protobuf Wire Codec & GeoJSON Bridge Tests
+// ---------------------------------------------------------------------------
+
+test "mvt: multi-layer encode/decode with all 7 MvtValue types and SecureMap key/value deduplication" {
+    let f1: Feature = Feature {
+        id: .Some(101u64),
+        tags: [
+            ("name", .String("Avenida Paulista")),
+            ("class", .String("primary")),
+            ("lanes", .Int(4i64)),
+            ("neg_int", .Int(-42i64)),
+            ("speed_kph", .UInt(50u64)),
+            ("elevation_delta", .SInt(-128i64)),
+            ("width_m", .Float(14.5f32)),
+            ("length_km", .Double(2.785)),
+            ("oneway", .Bool(false)),
+        ],
+        geom_type: .LineString,
+        geometry: .LineStrings([[PointI.new(100i32, 200i32), PointI.new(1500i32, 1800i32), PointI.new(3200i32, 2400i32)]]),
+    }
+    // Second feature reuses "class" -> "primary" and "oneway" -> false (must deduplicate!)
+    let f2: Feature = Feature {
+        id: .Some(102u64),
+        tags: [
+            ("name", .String("Rua Augusta")),
+            ("class", .String("primary")),
+            ("oneway", .Bool(false)),
+            ("toll", .Bool(true)),
+        ],
+        geom_type: .Point,
+        geometry: .Points([PointI.new(2048i32, 2048i32)]),
+    }
+    let roads: Layer = Layer {
+        version: 2u32,
+        name: "roads",
+        features: [move f1, move f2],
+        keys: [],
+        values: [],
+        extent: 4096u32,
+    }
+
+    let park_poly: PolygonI = PolygonI {
+        exterior: [PointI.new(500i32, 500i32), PointI.new(1500i32, 500i32), PointI.new(1500i32, 1500i32), PointI.new(500i32, 1500i32)],
+        interiors: [
+            [PointI.new(800i32, 800i32), PointI.new(800i32, 1200i32), PointI.new(1200i32, 1200i32), PointI.new(1200i32, 800i32)],
+        ],
+    }
+    let f3: Feature = Feature {
+        id: .None,
+        tags: [("landuse", .String("park")), ("name", .String("Trianon"))],
+        geom_type: .Polygon,
+        geometry: .Polygons([move park_poly]),
+    }
+    let landuse: Layer = Layer {
+        version: 2u32,
+        name: "landuse",
+        features: [move f3],
+        keys: [],
+        values: [],
+        extent: 4096u32,
+    }
+
+    let tile: Tile = Tile { layers: [move roads, move landuse] }
+    let wire: Vec<u8> = encode_tile(tile)?
+    assert wire.len() > 0u64
+
+    let dec: Tile = decode_tile(wire.view_of())?
+    assert dec.layers.len() == 2u64
+
+    // Check layer 0 ("roads") deduplication:
+    // f1 has 9 distinct keys; f2 adds only "toll" -> exactly 10 unique keys!
+    assert dec.layers[0u64].name == "roads"
+    assert dec.layers[0u64].version == 2u32
+    assert dec.layers[0u64].extent == 4096u32
+    assert dec.layers[0u64].keys.len() == 10u64
+    // f1 has 9 unique values; f2 adds "Rua Augusta" and Bool(true) (reuses "primary" and Bool(false)) -> 11 unique values!
+    assert dec.layers[0u64].values.len() == 11u64
+    assert dec.layers[0u64].features.len() == 2u64
+    assert dec.layers[0u64].features[0u64].id == .Some(101u64)
+    assert dec.layers[0u64].features[0u64].tags == tile.layers[0u64].features[0u64].tags
+    assert dec.layers[0u64].features[0u64].geometry == tile.layers[0u64].features[0u64].geometry
+    assert dec.layers[0u64].features[1u64].tags == tile.layers[0u64].features[1u64].tags
+    assert dec.layers[0u64].features[1u64].geometry == tile.layers[0u64].features[1u64].geometry
+
+    // Check layer 1 ("landuse") polygon with hole preserved verbatim
+    assert dec.layers[1u64].name == "landuse"
+    assert dec.layers[1u64].features.len() == 1u64
+    assert dec.layers[1u64].features[0u64].id == .None
+    assert dec.layers[1u64].features[0u64].geometry == tile.layers[1u64].features[0u64].geometry
+
+    // Re-encoding decoded tile is byte-for-byte deterministic
+    assert encode_tile(dec)? == wire
+
+    // Bridge: tile_to_geojson -> parse & validate with std.json.Value.parse!
+    let coord: TileCoord = TileCoord.new(14u8, 6071u32, 9291u32)?
+    let gj: str = tile_to_geojson(dec, coord)?
+    let parsed: std.json.Value = std.json.Value.parse(gj)?
+    assert parsed.is_object()
+    let .Some(fc_type) = parsed.get_view("type") else { assert false; return }
+    assert fc_type.as_str_view() == .Some("FeatureCollection")
+    let .Some(feats_val) = parsed.get_view("features") else { assert false; return }
+    assert feats_val.is_array()
+    assert feats_val.len() == 3u64
+
+    // Feature 0: LineString with id=101, _layer="roads", all typed JSON properties
+    let .Some(jf0) = feats_val.at_view(0u64) else { assert false; return }
+    let .Some(jid0) = jf0.get_view("id") else { assert false; return }
+    assert jid0.as_u64() == .Some(101u64)
+    let .Some(jp0) = jf0.get_view("properties") else { assert false; return }
+    let .Some(p_lyr) = jp0.get_view("_layer") else { assert false; return }
+    assert p_lyr.as_str_view() == .Some("roads")
+    let .Some(p_name) = jp0.get_view("name") else { assert false; return }
+    assert p_name.as_str_view() == .Some("Avenida Paulista")
+    let .Some(p_neg) = jp0.get_view("neg_int") else { assert false; return }
+    assert p_neg.as_i64() == .Some(-42i64)
+    let .Some(p_elev) = jp0.get_view("elevation_delta") else { assert false; return }
+    assert p_elev.as_i64() == .Some(-128i64)
+    let .Some(p_ow) = jp0.get_view("oneway") else { assert false; return }
+    assert p_ow.as_bool() == .Some(false)
+    let .Some(jg0) = jf0.get_view("geometry") else { assert false; return }
+    let .Some(jg0_t) = jg0.get_view("type") else { assert false; return }
+    assert jg0_t.as_str_view() == .Some("LineString")
+
+    // Feature 2: Polygon with 2 rings (exterior + hole), each closed with 5 positions (4 + repeat first)
+    let .Some(jf2) = feats_val.at_view(2u64) else { assert false; return }
+    let .Some(jg2) = jf2.get_view("geometry") else { assert false; return }
+    let .Some(jg2_t) = jg2.get_view("type") else { assert false; return }
+    assert jg2_t.as_str_view() == .Some("Polygon")
+    let .Some(jc2) = jg2.get_view("coordinates") else { assert false; return }
+    assert jc2.len() == 2u64
+    let .Some(ext_ring) = jc2.at_view(0u64) else { assert false; return }
+    assert ext_ring.len() == 5u64
+    let .Some(p0_arr) = ext_ring.at_view(0u64) else { assert false; return }
+    let .Some(p4_arr) = ext_ring.at_view(4u64) else { assert false; return }
+    let .Some(p0_lon_v) = p0_arr.at_view(0u64) else { assert false; return }
+    let .Some(p4_lon_v) = p4_arr.at_view(0u64) else { assert false; return }
+    assert p0_lon_v.as_f64() == p4_lon_v.as_f64()
+    let .Some(first_lon) = p0_lon_v.as_f64() else { assert false; return }
+    let bb: BBox = tile_bounds_wgs84(coord)?
+    assert first_lon > bb.min_lon && first_lon < bb.max_lon
+    assert close_geo(first_lon, bb.min_lon + (500.0 / 4096.0) * (bb.max_lon - bb.min_lon), 1e-9)
+}
+
+test "mvt: unpacked tags/geometry, out-of-order fields, unknown extensions, and tag bounds validation" {
+    // Hand-craft a valid Protobuf wire Layer where:
+    // - Unknown extension fields appear at Tile (field 99 varint), Layer (field 50 fixed64), Feature (field 40 fixed32)
+    // - Feature (field 2) appears BEFORE keys (field 3), values (field 4), and name (field 1)!
+    // - Feature uses UNPACKED wire-type-0 tags (field 2) and UNPACKED geometry (field 4) BEFORE type (field 3)!
+    let feat: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Unknown field 40 fixed32
+    feat.push_byte(((40u32 << 3u32) | 5u32).to_u8())
+    feat.push_u32_le(0xDEAD_BEEFu32)
+    // Unpacked geometry (field 4, wire type 0): [9, 50, 34] = Point(25, 17)
+    feat.push_byte(0x20u8)
+    feat.push_byte(9u8)
+    feat.push_byte(0x20u8)
+    feat.push_byte(50u8)
+    feat.push_byte(0x20u8)
+    feat.push_byte(34u8)
+    // Unpacked tags (field 2, wire type 0): key=0, val=0
+    feat.push_byte(0x10u8)
+    feat.push_byte(0u8)
+    feat.push_byte(0x10u8)
+    feat.push_byte(0u8)
+    // Geometry type AFTER geometry (field 3, wire type 0): POINT = 1
+    feat.push_byte(0x18u8)
+    feat.push_byte(1u8)
+
+    let val_msg: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Field 1 string "poi"
+    val_msg.push_byte(0x0au8)
+    val_msg.push_byte(3u8)
+    val_msg.push_str("poi")
+
+    let lyr_msg: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Unknown field 50 fixed64 (tag = (50<<3)|1 = 401 -> 0x91 0x03)
+    lyr_msg.push_byte(0x91u8)
+    lyr_msg.push_byte(0x03u8)
+    lyr_msg.push_u64_le(0x0102_0304_0506_0708u64)
+    // Field 2 (feature) BEFORE keys, values, name
+    lyr_msg.push_byte(0x12u8)
+    lyr_msg.push_byte(feat.len().to_u8())
+    lyr_msg.push_bytes(feat.view_of())
+    // Field 3 (key "kind")
+    lyr_msg.push_byte(0x1au8)
+    lyr_msg.push_byte(4u8)
+    lyr_msg.push_str("kind")
+    // Field 4 (value "poi")
+    lyr_msg.push_byte(0x22u8)
+    lyr_msg.push_byte(val_msg.len().to_u8())
+    lyr_msg.push_bytes(val_msg.view_of())
+    // Field 1 (name "places")
+    lyr_msg.push_byte(0x0au8)
+    lyr_msg.push_byte(6u8)
+    lyr_msg.push_str("places")
+    // Field 15 (version 2)
+    lyr_msg.push_byte(0x78u8)
+    lyr_msg.push_byte(2u8)
+
+    let tile_msg: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Unknown Tile field 99 varint (tag = (99<<3)|0 = 792 -> 0x98 0x06)
+    tile_msg.push_byte(0x98u8)
+    tile_msg.push_byte(0x06u8)
+    tile_msg.push_byte(42u8)
+    // Field 3 (layer)
+    tile_msg.push_byte(0x1au8)
+    tile_msg.push_byte(lyr_msg.len().to_u8())
+    tile_msg.push_bytes(lyr_msg.view_of())
+
+    let decoded: Tile = decode_tile(tile_msg.view_of())?
+    assert decoded.layers.len() == 1u64
+    assert decoded.layers[0u64].name == "places"
+    assert decoded.layers[0u64].extent == 4096u32
+    assert decoded.layers[0u64].features.len() == 1u64
+    assert decoded.layers[0u64].features[0u64].tags == [("kind", .String("poi"))]
+    assert decoded.layers[0u64].features[0u64].geometry == .Points([PointI.new(25i32, 17i32)])
+
+    // Tag key index out of bounds must fail cleanly
+    let bad_lyr: std.bytes.Bytes = std.bytes.Bytes.new()
+    // name "x"
+    bad_lyr.push_byte(0x0au8)
+    bad_lyr.push_byte(1u8)
+    bad_lyr.push_str("x")
+    // feature with packed tags [0, 0] while keys/values are empty
+    bad_lyr.push_byte(0x12u8)
+    bad_lyr.push_byte(4u8)
+    bad_lyr.push_byte(0x12u8)
+    bad_lyr.push_byte(2u8)
+    bad_lyr.push_byte(0u8)
+    bad_lyr.push_byte(0u8)
+    let bad_tile: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_tile.push_byte(0x1au8)
+    bad_tile.push_byte(bad_lyr.len().to_u8())
+    bad_tile.push_bytes(bad_lyr.view_of())
+    assert (try decode_tile(bad_tile.view_of())) == .Err(.KeyIndexOutOfBounds { idx: 0u32, len: 0u64 })
+
+    // Missing layer name fails MissingLayerName
+    let nameless: [u8; 4] = [0x1au8, 2u8, 0x78u8, 2u8]
+    assert (try decode_tile(nameless)) == .Err(.MissingLayerName)
+
+    // Truncated varint fails UnexpectedEof
+    let trunc_vi: [u8; 2] = [0x1au8, 0x80u8]
+    assert (try decode_tile(trunc_vi)) is .Err(.UnexpectedEof { .. })
+
+    // 11-byte varint fails MalformedVarint
+    let long_vi: [u8; 12] = [0x08u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]
+    assert (try decode_tile(long_vi)) is .Err(.MalformedVarint { .. })
+}
+
+test "mvt: winding normalization, distinct value wire types, legacy groups, GeoJSON Multi* & limits" {
+    // Polygon with reversed exterior (CCW) and reversed hole (CW) + redundant closing vertex
+    // must normalize automatically to valid MVT v2.1 winding on encode!
+    let reversed_poly: PolygonI = PolygonI {
+        exterior: [
+            PointI.new(0i32, 0i32),
+            PointI.new(0i32, 100i32),
+            PointI.new(100i32, 100i32),
+            PointI.new(100i32, 0i32),
+            PointI.new(0i32, 0i32),
+        ],
+        interiors: [
+            [
+                PointI.new(20i32, 20i32),
+                PointI.new(80i32, 20i32),
+                PointI.new(80i32, 80i32),
+                PointI.new(20i32, 80i32),
+                PointI.new(20i32, 20i32),
+            ],
+        ],
+    }
+    let cmds: Vec<u32> = encode_geometry(.Polygons([move reversed_poly]))?
+    let dec_g: MvtGeometry = decode_geometry(.Polygon, cmds.view_of())?
+    match dec_g {
+        .Polygons(ps) => {
+            assert ps.len() == 1u64
+            assert ring_winding_sign(ps[0u64].exterior.view_of()) == 1i8
+            assert ps[0u64].interiors.len() == 1u64
+            assert ring_winding_sign(ps[0u64].interiors[0u64].view_of()) == -1i8
+        },
+        _ => assert false,
+    }
+
+    // Distinct MVT scalar types with same numeric magnitude must NOT collapse during SecureMap dedup:
+    // Int(7), UInt(7), SInt(7) are 3 distinct Value entries on the wire!
+    let f_vals: Feature = Feature {
+        id: .Some(1u64),
+        tags: [
+            ("i", .Int(7i64)),
+            ("u", .UInt(7u64)),
+            ("s", .SInt(7i64)),
+            ("nan_f", .Float(std.f32.NAN)),
+            ("inf_d", .Double(std.f64.INFINITY)),
+            ("_layer", .String("custom_override")),
+        ],
+        geom_type: .Point,
+        geometry: .Points([PointI.new(10i32, 10i32), PointI.new(20i32, 20i32)]),
+    }
+    let f_mls: Feature = Feature.new(.LineStrings([
+        [PointI.new(0i32, 0i32), PointI.new(10i32, 10i32)],
+        [PointI.new(20i32, 20i32), PointI.new(30i32, 30i32)],
+    ]))
+    let f_unk: Feature = Feature.new(.Unknown)
+    let lyr: Layer = Layer {
+        version: 2u32,
+        name: "mixed",
+        features: [move f_vals, move f_mls, move f_unk],
+        keys: [],
+        values: [],
+        extent: 4096u32,
+    }
+    let wire: Vec<u8> = encode_tile(Tile { layers: [move lyr] })?
+    let dec: Tile = decode_tile(wire.view_of())?
+    assert dec.layers[0u64].values.len() == 6u64
+    assert dec.layers[0u64].features[0u64].tags[0u64].1 == .Int(7i64)
+    assert dec.layers[0u64].features[0u64].tags[1u64].1 == .UInt(7u64)
+    assert dec.layers[0u64].features[0u64].tags[2u64].1 == .SInt(7i64)
+
+    // GeoJSON output remains valid RFC 8259 JSON even with NaN/Inf floats (emitted as null),
+    // MultiPoint, MultiLineString, Unknown (geometry: null), and respects user's `_layer` property.
+    let gj: str = layer_to_geojson(dec.layers[0u64], TileCoord { z: 2u8, x: 1u32, y: 1u32 })?
+    let parsed: std.json.Value = std.json.Value.parse(gj)?
+    let .Some(feats) = parsed.get_view("features") else { assert false; return }
+    assert feats.len() == 3u64
+    let .Some(p0) = feats.at_view(0u64) else { assert false; return }
+    let .Some(props0) = p0.get_view("properties") else { assert false; return }
+    let .Some(lyr_prop) = props0.get_view("_layer") else { assert false; return }
+    assert lyr_prop.as_str_view() == .Some("custom_override")
+    let .Some(nan_prop) = props0.get_view("nan_f") else { assert false; return }
+    assert nan_prop.is_null()
+    let .Some(g0) = p0.get_view("geometry") else { assert false; return }
+    let .Some(g0t) = g0.get_view("type") else { assert false; return }
+    assert g0t.as_str_view() == .Some("MultiPoint")
+    let .Some(p1) = feats.at_view(1u64) else { assert false; return }
+    let .Some(g1) = p1.get_view("geometry") else { assert false; return }
+    let .Some(g1t) = g1.get_view("type") else { assert false; return }
+    assert g1t.as_str_view() == .Some("MultiLineString")
+    let .Some(p2) = feats.at_view(2u64) else { assert false; return }
+    let .Some(g2) = p2.get_view("geometry") else { assert false; return }
+    assert g2.is_null()
+
+    // Anti-DoS limit enforcement
+    let strict: MvtLimits = MvtLimits {
+        max_layers: 1u64,
+        max_features_per_layer: 2u64,
+        max_keys_per_layer: 64u64,
+        max_values_per_layer: 64u64,
+        max_tags_per_feature: 64u64,
+        max_geometry_cmds: 64u64,
+        max_group_depth: 2u64,
+    }
+    assert (try decode_tile_with_limits(wire.view_of(), strict)) is .Err(.LimitExceeded { .. })
+
+    // Legacy Protobuf SGROUP/EGROUP skip on unknown field 16:
+    // tag (16<<3)|3 = 131 (0x83, 0x01), inner field 1 varint = 5 (0x08, 0x05), end tag (16<<3)|4 = 132 (0x84, 0x01)
+    let with_group: [u8; 6] = [0x83u8, 0x01u8, 0x08u8, 0x05u8, 0x84u8, 0x01u8]
+    assert decode_tile(with_group)?.layers.len() == 0u64
+
+    // Invalid UTF-8 in Layer.name rejected
+    let bad_utf8: [u8; 6] = [0x1au8, 4u8, 0x0au8, 2u8, 0xffu8, 0xfeu8]
+    assert (try decode_tile(bad_utf8)) is .Err(.InvalidUtf8 { .. })
+
+    // Feature geom_type mismatch rejected on encode
+    let bad_feat: Feature = Feature {
+        id: .None,
+        tags: [],
+        geom_type: .Polygon,
+        geometry: .Points([PointI.new(1i32, 2i32)]),
+    }
+    let bad_lyr: Layer = Layer {
+        version: 2u32,
+        name: "bad",
+        features: [move bad_feat],
+        keys: [],
+        values: [],
+        extent: 4096u32,
+    }
+    assert (try encode_tile(Tile { layers: [move bad_lyr] })) is .Err(.InvalidGeomType { .. })
+}

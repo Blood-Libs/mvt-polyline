@@ -1,0 +1,11 @@
+/// Pure Blood geospatial vector-tile & route-encoding library:
+/// Mapbox Vector Tiles v2.1 (wire protobuf + geometry command codec + GeoJSON bridge),
+/// Google Encoded Polyline Algorithm (precision 5/6 and 1..=11), and Slippy Map / Web Mercator
+/// (EPSG:3857) / Bing Maps Quadkey math.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "mvt_polyline"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,305 @@
+/// Google Encoded Polyline Algorithm codec (precision 5, precision 6, and general 1..=11).
+///
+/// Implements half-away-from-zero scaling matching the official Google Encoded Polyline
+/// specification and `georust/polyline`, strict validation of ASCII range `63..=126`,
+/// truncation, varint/coordinate overflow, NaN/Inf rejection, and zero-allocation
+/// validation (`is_valid_polyline`, `is_valid_polyline_bytes`, `count_polyline_coords`).
+namespace mvt_polyline
+
+/// Minimum supported polyline decimal precision.
+pub const POLYLINE_MIN_PRECISION: u32 = 1u32
+
+/// Maximum supported polyline decimal precision (`180 * 10^11 < 2^53`, exact in `f64`).
+pub const POLYLINE_MAX_PRECISION: u32 = 11u32
+
+/// Standard Google Maps Polyline precision (5 decimal places, ~1.1 m resolution).
+pub const POLYLINE_PRECISION_5: u32 = 5u32
+
+/// High-precision OSRM / Valhalla / Mapbox Polyline precision (6 decimal places, ~0.11 m resolution).
+pub const POLYLINE_PRECISION_6: u32 = 6u32
+
+/// Smallest valid ASCII byte in an encoded polyline (`'?'` = 63).
+priv const POLYLINE_MIN_BYTE: u8 = 63u8
+
+/// Largest valid ASCII byte in an encoded polyline (`'~'` = 126 = 63 + 0x3f).
+priv const POLYLINE_MAX_BYTE: u8 = 126u8
+
+/// Return `10^precision` for `precision in 1..=11` with zero allocations.
+@inline
+priv fn pow10_i64(precision: u32) -> i64 fails { PolylineError } {
+    match precision {
+        1u32 => 10i64,
+        2u32 => 100i64,
+        3u32 => 1_000i64,
+        4u32 => 10_000i64,
+        5u32 => 100_000i64,
+        6u32 => 1_000_000i64,
+        7u32 => 10_000_000i64,
+        8u32 => 100_000_000i64,
+        9u32 => 1_000_000_000i64,
+        10u32 => 10_000_000_000i64,
+        11u32 => 100_000_000_000i64,
+        _ => fail PolylineError.InvalidPrecision { precision },
+    }
+}
+
+/// Encode a signed 64-bit integer delta using Google Polyline's bit-inversion ZigZag transform.
+@inline
+@overflow(wrap)
+priv fn polyline_zigzag_encode(delta: i64) -> u64 {
+    let shifted: u64 = delta.to_u64() << 1u64
+    if delta < 0i64 { ~shifted } else { shifted }
+}
+
+/// Decode an unsigned 64-bit Google Polyline ZigZag integer back into a signed delta.
+@inline
+@overflow(wrap)
+priv fn polyline_zigzag_decode(u: u64) -> i64 {
+    let shifted: u64 = u >> 1u64
+    if (u & 1u64) != 0u64 { (~shifted).to_i64() } else { shifted.to_i64() }
+}
+
+/// Scale a finite coordinate by `factor` using half-away-from-zero rounding (`std.f64.round`).
+@inline
+priv fn scale_coord(v: f64, factor_f: f64) -> i64 {
+    (v * factor_f).round().to_i64()
+}
+
+/// Append a single signed delta to `out` in Google Encoded Polyline 5-bit ASCII chunks (`63..=126`).
+@inline
+priv fn encode_delta_into(delta: i64, mut out: std.bytes.Bytes) {
+    let v: u64 = polyline_zigzag_encode(delta)
+    while v >= 0x20u64 {
+        let ch: u8 = ((0x20u64 | (v & 0x1fu64)) + 63u64).to_u8()
+        out.push_byte(ch)
+        v = v >> 5u64
+    }
+    out.push_byte((v + 63u64).to_u8())
+}
+
+/// Decode one signed delta starting at `pos`, strictly enforcing bytes in `63..=126`,
+/// termination (no trailing continuation bit `0x20`), and 64-bit varint width.
+@inline
+priv fn decode_next_delta(bytes: [u8], mut pos: u64) -> i64 fails { PolylineError } {
+    let start: u64 = pos
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let finished: bool = false
+    let n: u64 = bytes.len()
+
+    while pos < n {
+        let b: u8 = bytes[pos]
+        if b < POLYLINE_MIN_BYTE || b > POLYLINE_MAX_BYTE {
+            fail PolylineError.InvalidByte { byte: b, idx: pos }
+        }
+        let chunk: u64 = (b - POLYLINE_MIN_BYTE).to_u64()
+        let has_more: bool = (chunk & 0x20u64) != 0u64
+        let low5: u64 = chunk & 0x1fu64
+        if shift >= 60u64 {
+            if shift > 60u64 || has_more || low5 > 0x0fu64 {
+                fail PolylineError.VarintOverflow { idx: pos }
+            }
+        }
+        result = result | (low5 << shift)
+        pos += 1u64
+        if !has_more {
+            finished = true
+            break
+        }
+        shift += 5u64
+    }
+
+    if !finished {
+        fail PolylineError.TruncatedValue { idx: start }
+    }
+    polyline_zigzag_decode(result)
+}
+
+/// Encode `coords` into a Google Encoded Polyline string with `precision` decimal places (`1..=11`).
+/// Rejects `NaN`, `±Inf`, out-of-range latitude/longitude, and invalid precision.
+pub fn encode_polyline(coords: [Coord], precision: u32) -> str fails { PolylineError } {
+    let factor: i64 = pow10_i64(precision)?
+    let factor_f: f64 = factor.to_f64()
+    let n: u64 = coords.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 10u64)
+    let prev_lat: i64 = 0i64
+    let prev_lon: i64 = 0i64
+
+    for i in 0u64..n {
+        let c: Coord = coords[i]
+        if !c.lat.is_finite() || c.lat < -90.0 || c.lat > 90.0 {
+            fail PolylineError.InvalidLatitude { lat: c.lat, idx: i }
+        }
+        if !c.lon.is_finite() || c.lon < -180.0 || c.lon > 180.0 {
+            fail PolylineError.InvalidLongitude { lon: c.lon, idx: i }
+        }
+        let slat: i64 = scale_coord(c.lat, factor_f)
+        let slon: i64 = scale_coord(c.lon, factor_f)
+        let dlat: i64 = slat.checked_sub(prev_lat) catch {
+            std.Overflow {} => fail PolylineError.CoordOverflow { idx: i },
+        }
+        let dlon: i64 = slon.checked_sub(prev_lon) catch {
+            std.Overflow {} => fail PolylineError.CoordOverflow { idx: i },
+        }
+        encode_delta_into(dlat, mut out)
+        encode_delta_into(dlon, mut out)
+        prev_lat = slat
+        prev_lon = slon
+    }
+
+    out.to_str() catch {
+        std.Malformed { .. } => fail PolylineError.InvalidByte { byte: 0u8, idx: 0u64 },
+    }
+}
+
+/// Validate a Google Encoded Polyline byte slice and return its coordinate count with zero heap allocations.
+pub fn count_polyline_coords_bytes(bytes: [u8], precision: u32) -> u64 fails { PolylineError } {
+    let factor: i64 = pow10_i64(precision)?
+    let factor_f: f64 = factor.to_f64()
+    let max_lat_s: i64 = 90i64 * factor
+    let max_lon_s: i64 = 180i64 * factor
+    let scaled_lat: i64 = 0i64
+    let scaled_lon: i64 = 0i64
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let n: u64 = bytes.len()
+
+    while pos < n {
+        let lat_start: u64 = pos
+        let dlat: i64 = decode_next_delta(bytes, mut pos)?
+        scaled_lat = scaled_lat.checked_add(dlat) catch {
+            std.Overflow {} => fail PolylineError.CoordOverflow { idx: lat_start },
+        }
+        if scaled_lat < -max_lat_s || scaled_lat > max_lat_s {
+            fail PolylineError.InvalidLatitude { lat: scaled_lat.to_f64() / factor_f, idx: lat_start }
+        }
+
+        if pos >= n {
+            fail PolylineError.MissingLongitude { idx: lat_start }
+        }
+        let lon_start: u64 = pos
+        let dlon: i64 = decode_next_delta(bytes, mut pos)?
+        scaled_lon = scaled_lon.checked_add(dlon) catch {
+            std.Overflow {} => fail PolylineError.CoordOverflow { idx: lon_start },
+        }
+        if scaled_lon < -max_lon_s || scaled_lon > max_lon_s {
+            fail PolylineError.InvalidLongitude { lon: scaled_lon.to_f64() / factor_f, idx: lon_start }
+        }
+        count += 1u64
+    }
+
+    count
+}
+
+/// Validate a Google Encoded Polyline string and return its coordinate count with zero heap allocations.
+@inline
+pub fn count_polyline_coords(encoded: str, precision: u32) -> u64 fails { PolylineError } {
+    let bytes: [u8] = encoded
+    count_polyline_coords_bytes(bytes, precision)?
+}
+
+/// Return `true` iff `bytes` is a strictly valid Google Encoded Polyline at `precision` (`1..=11`).
+/// Guaranteed zero heap allocations (`@budget(max_heap_allocs: 0)`).
+@inline
+pub fn is_valid_polyline_bytes(bytes: [u8], precision: u32) -> bool {
+    let res: Result<u64, PolylineError> = try count_polyline_coords_bytes(bytes, precision)
+    res.is_ok()
+}
+
+/// Return `true` iff `encoded` is a strictly valid Google Encoded Polyline at `precision` (`1..=11`).
+/// Guaranteed zero heap allocations (`@budget(max_heap_allocs: 0)`).
+@inline
+pub fn is_valid_polyline(encoded: str, precision: u32) -> bool {
+    let bytes: [u8] = encoded
+    is_valid_polyline_bytes(bytes, precision)
+}
+
+/// Decode a Google Encoded Polyline byte slice at `precision` (`1..=11`) into `Vec<Coord>`.
+pub fn decode_polyline_bytes(bytes: [u8], precision: u32) -> Vec<Coord> fails { PolylineError } {
+    let factor: i64 = pow10_i64(precision)?
+    let factor_f: f64 = factor.to_f64()
+    let max_lat_s: i64 = 90i64 * factor
+    let max_lon_s: i64 = 180i64 * factor
+    let scaled_lat: i64 = 0i64
+    let scaled_lon: i64 = 0i64
+    let pos: u64 = 0u64
+    let n: u64 = bytes.len()
+    let est: u64 = if n == 0u64 { 0u64 } else { n / 8u64 + 1u64 }
+    let coords: Vec<Coord> = Vec.with_capacity<Coord>(est)
+
+    while pos < n {
+        let lat_start: u64 = pos
+        let dlat: i64 = decode_next_delta(bytes, mut pos)?
+        scaled_lat = scaled_lat.checked_add(dlat) catch {
+            std.Overflow {} => fail PolylineError.CoordOverflow { idx: lat_start },
+        }
+        let lat: f64 = scaled_lat.to_f64() / factor_f
+        if scaled_lat < -max_lat_s || scaled_lat > max_lat_s {
+            fail PolylineError.InvalidLatitude { lat, idx: lat_start }
+        }
+
+        if pos >= n {
+            fail PolylineError.MissingLongitude { idx: lat_start }
+        }
+        let lon_start: u64 = pos
+        let dlon: i64 = decode_next_delta(bytes, mut pos)?
+        scaled_lon = scaled_lon.checked_add(dlon) catch {
+            std.Overflow {} => fail PolylineError.CoordOverflow { idx: lon_start },
+        }
+        let lon: f64 = scaled_lon.to_f64() / factor_f
+        if scaled_lon < -max_lon_s || scaled_lon > max_lon_s {
+            fail PolylineError.InvalidLongitude { lon, idx: lon_start }
+        }
+
+        coords.push(Coord { lat, lon })
+    }
+
+    coords
+}
+
+/// Decode a Google Encoded Polyline string at `precision` (`1..=11`) into `Vec<Coord>`.
+@inline
+pub fn decode_polyline(encoded: str, precision: u32) -> Vec<Coord> fails { PolylineError } {
+    let bytes: [u8] = encoded
+    decode_polyline_bytes(bytes, precision)?
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic Precision 5 & 6 Helpers
+// ---------------------------------------------------------------------------
+
+/// Encode `coords` using Google Maps standard precision 5 (`1e5`).
+@inline
+pub fn encode_polyline5(coords: [Coord]) -> str fails { PolylineError } {
+    encode_polyline(coords, POLYLINE_PRECISION_5)?
+}
+
+/// Decode a Google Maps standard precision-5 (`1e5`) encoded polyline.
+@inline
+pub fn decode_polyline5(encoded: str) -> Vec<Coord> fails { PolylineError } {
+    decode_polyline(encoded, POLYLINE_PRECISION_5)?
+}
+
+/// Encode `coords` using high-precision OSRM / Valhalla / Mapbox precision 6 (`1e6`).
+@inline
+pub fn encode_polyline6(coords: [Coord]) -> str fails { PolylineError } {
+    encode_polyline(coords, POLYLINE_PRECISION_6)?
+}
+
+/// Decode a high-precision OSRM / Valhalla / Mapbox precision-6 (`1e6`) encoded polyline.
+@inline
+pub fn decode_polyline6(encoded: str) -> Vec<Coord> fails { PolylineError } {
+    decode_polyline(encoded, POLYLINE_PRECISION_6)?
+}
+
+/// Zero-allocation validator for precision-5 polylines.
+@inline
+pub fn is_valid_polyline5(encoded: str) -> bool {
+    is_valid_polyline(encoded, POLYLINE_PRECISION_5)
+}
+
+/// Zero-allocation validator for precision-6 polylines.
+@inline
+pub fn is_valid_polyline6(encoded: str) -> bool {
+    is_valid_polyline(encoded, POLYLINE_PRECISION_6)
+}

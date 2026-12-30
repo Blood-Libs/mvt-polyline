@@ -1,0 +1,194 @@
+/// Core geospatial coordinate type (`Coord`), structured error types (`PolylineError`,
+/// `TileError`, `MvtError`), anti-DoS decoding limits (`MvtLimits`), and GeoJSON export options.
+namespace mvt_polyline
+
+/// A WGS84 geographic coordinate in decimal degrees (`lat in [-90, 90]`, `lon in [-180, 180]`).
+@derive(Copy, Eq, Show)
+pub struct Coord {
+    /// Latitude in decimal degrees (`-90.0..=90.0`, North positive).
+    pub lat: f64,
+    /// Longitude in decimal degrees (`-180.0..=180.0`, East positive).
+    pub lon: f64,
+}
+
+/// Construct a `Coord` from `(lat, lon)` order (matching Google Encoded Polyline documentation).
+@inline
+pub fn Coord.lat_lon(lat: f64, lon: f64) -> Coord {
+    Coord { lat, lon }
+}
+
+/// Construct a `Coord` from `(lon, lat)` order (matching GeoJSON / `georust` `(x, y)` convention).
+@inline
+pub fn Coord.lon_lat(lon: f64, lat: f64) -> Coord {
+    Coord { lat, lon }
+}
+
+/// Construct a `Coord` from `(x: lon, y: lat)` order.
+@inline
+pub fn Coord.xy(x: f64, y: f64) -> Coord {
+    Coord { lat: y, lon: x }
+}
+
+/// Return `true` iff `lat` and `lon` are finite and within WGS84 bounds (`[-90, 90]` and `[-180, 180]`).
+@inline
+pub fn Coord.is_valid(c: Coord) -> bool {
+    c.lat.is_finite()
+        && c.lon.is_finite()
+        && c.lat >= -90.0
+        && c.lat <= 90.0
+        && c.lon >= -180.0
+        && c.lon <= 180.0
+}
+
+// ---------------------------------------------------------------------------
+// Polyline Errors
+// ---------------------------------------------------------------------------
+
+/// Errors produced by Google Encoded Polyline encoding or decoding.
+@derive(Copy, Eq, Show)
+pub enum PolylineError {
+    /// Precision outside supported `1..=11` decimal places.
+    InvalidPrecision { precision: u32 },
+    /// Latitude is non-finite (`NaN`/`Inf`) or outside `-90.0..=90.0`.
+    InvalidLatitude { lat: f64, idx: u64 },
+    /// Longitude is non-finite (`NaN`/`Inf`) or outside `-180.0..=180.0`.
+    InvalidLongitude { lon: f64, idx: u64 },
+    /// Encoded byte outside the valid Google Polyline ASCII range `63..=126` (`'?'..='~'`).
+    InvalidByte { byte: u8, idx: u64 },
+    /// Input ended while a continuation bit (`0x20`) was still set.
+    TruncatedValue { idx: u64 },
+    /// Decoded a latitude without a matching longitude pair.
+    MissingLongitude { idx: u64 },
+    /// Encoded delta exceeded 64-bit integer width.
+    VarintOverflow { idx: u64 },
+    /// Accumulated or differenced scaled coordinate overflowed `i64`.
+    CoordOverflow { idx: u64 },
+}
+
+// ---------------------------------------------------------------------------
+// Tile / Projection Errors
+// ---------------------------------------------------------------------------
+
+/// Errors produced by Slippy Map Tile, Bing Maps Quadkey, or Web Mercator (EPSG:3857) operations.
+@derive(Copy, Eq, Show)
+pub enum TileError {
+    /// Zoom level exceeds `TILE_MAX_ZOOM` (`30`).
+    InvalidZoom { z: u8 },
+    /// Tile index `x` or `y` is not strictly less than `2^z`.
+    TileOutOfBounds { z: u8, x: u32, y: u32 },
+    /// Geographic `(lon, lat)` is non-finite or outside `[-180, 180] x [-90, 90]`.
+    InvalidCoordinate { lon: f64, lat: f64 },
+    /// Web Mercator `(mx, my)` coordinate is non-finite (`NaN`/`Inf`).
+    InvalidMercatorCoord { mx: f64, my: f64 },
+    /// Quadkey string length exceeds `TILE_MAX_ZOOM` (`30`).
+    InvalidQuadkeyLength { len: u64, max: u64 },
+    /// Quadkey byte is outside `'0'..='3'`.
+    InvalidQuadkeyByte { byte: u8, idx: u64 },
+    /// Tile coordinate extent must be `> 0`.
+    InvalidExtent { extent: u32 },
+    /// Caller-supplied output buffer is too small for the quadkey.
+    BufferTooSmall { need: u64, have: u64 },
+}
+
+// ---------------------------------------------------------------------------
+// MVT Errors, Limits & Options
+// ---------------------------------------------------------------------------
+
+/// Errors produced by Mapbox Vector Tile v2.1 geometry codec, Protobuf wire codec, or GeoJSON export.
+@derive(Eq, Show)
+pub enum MvtError {
+    /// Protobuf wire input ended unexpectedly before a varint, fixed field, or length-delimited payload completed.
+    UnexpectedEof { at: u64 },
+    /// Protobuf varint exceeded 10 bytes (64-bit maximum).
+    MalformedVarint { at: u64 },
+    /// Encountered an unknown or unsupported Protobuf wire type (6, 7, or unmatched end-group 4).
+    InvalidWireType { wire_type: u8, at: u64 },
+    /// Protobuf field number was `0` or exceeded `2^29 - 1`.
+    InvalidFieldNumber { field: u32, at: u64 },
+    /// Length-delimited payload length exceeded remaining input bytes.
+    LengthOverflow { at: u64 },
+    /// String field (`Layer.name`, `Layer.keys`, or `Value.string_value`) contained invalid UTF-8.
+    InvalidUtf8 { at: u64 },
+    /// `Feature.type` enum value outside `0..=3` (`Unknown..Polygon`).
+    InvalidGeomType { raw: u32, at: u64 },
+    /// Geometry command ID is not one of `MoveTo (1)`, `LineTo (2)`, `ClosePath (7)` or has an invalid count.
+    InvalidCommand { id: u8, count: u32, at: u64 },
+    /// Command ID is illegal for the feature's `GeomType` (e.g. `ClosePath` on a `LineString` or `Point`).
+    UnexpectedCommand { id: u8, geom_type: GeomType, at: u64 },
+    /// Geometry command integer carried `count == 0`.
+    EmptyCommandCount { id: u8, at: u64 },
+    /// Geometry integer stream ended before all parameter pairs of the active command were read.
+    TruncatedGeometry { at: u64 },
+    /// Cursor coordinate delta addition/subtraction overflowed `i32`.
+    CoordinateOverflow { at: u64 },
+    /// Polygon ring lacked a terminating `ClosePath` command.
+    UnclosedPolygonRing { at: u64 },
+    /// Polygon ring was degenerate (`< 3` vertices or zero area) or an interior hole appeared before an exterior shell.
+    InvalidPolygonRing { at: u64 },
+    /// `Feature.tags` had an odd number of entries (must be `[key_idx, val_idx]` pairs).
+    OddTagsLength { len: u64 },
+    /// `Feature.tags` referenced a key index outside `Layer.keys`.
+    KeyIndexOutOfBounds { idx: u32, len: u64 },
+    /// `Feature.tags` referenced a value index outside `Layer.values`.
+    ValueIndexOutOfBounds { idx: u32, len: u64 },
+    /// `Layer.name` (required field 1) was absent.
+    MissingLayerName,
+    /// `Layer.extent` was `0`.
+    InvalidExtent { extent: u32 },
+    /// `Layer.version` was `0` or unsupported (valid MVT versions are `1` and `2`).
+    UnsupportedLayerVersion { version: u32 },
+    /// Tile coordinate passed to `tile_to_geojson` was out of bounds.
+    InvalidTileCoord { z: u8, x: u32, y: u32 },
+    /// Anti-DoS decoder limit exceeded.
+    LimitExceeded { what: str, count: u64, limit: u64 },
+}
+
+/// Default anti-DoS ceilings for `decode_tile` and `decode_geometry`.
+pub const DEFAULT_MAX_LAYERS: u64 = 1024u64
+pub const DEFAULT_MAX_FEATURES_PER_LAYER: u64 = 1_000_000u64
+pub const DEFAULT_MAX_KEYS_PER_LAYER: u64 = 1_000_000u64
+pub const DEFAULT_MAX_VALUES_PER_LAYER: u64 = 1_000_000u64
+pub const DEFAULT_MAX_TAGS_PER_FEATURE: u64 = 65_536u64
+pub const DEFAULT_MAX_GEOMETRY_CMDS: u64 = 4_000_000u64
+pub const DEFAULT_MAX_GROUP_DEPTH: u64 = 32u64
+
+/// Configurable anti-DoS bounds enforced during MVT decoding.
+@derive(Copy, Eq, Show)
+pub struct MvtLimits {
+    /// Maximum layers permitted in one `Tile`.
+    pub max_layers: u64 = DEFAULT_MAX_LAYERS,
+    /// Maximum features permitted in one `Layer`.
+    pub max_features_per_layer: u64 = DEFAULT_MAX_FEATURES_PER_LAYER,
+    /// Maximum keys in one `Layer` string table.
+    pub max_keys_per_layer: u64 = DEFAULT_MAX_KEYS_PER_LAYER,
+    /// Maximum values in one `Layer` value table.
+    pub max_values_per_layer: u64 = DEFAULT_MAX_VALUES_PER_LAYER,
+    /// Maximum tag integers (`2 * pairs`) per `Feature`.
+    pub max_tags_per_feature: u64 = DEFAULT_MAX_TAGS_PER_FEATURE,
+    /// Maximum raw `uint32` command/parameter integers per `Feature.geometry`.
+    pub max_geometry_cmds: u64 = DEFAULT_MAX_GEOMETRY_CMDS,
+    /// Maximum nesting depth when skipping legacy Protobuf wire groups (wire type 3/4).
+    pub max_group_depth: u64 = DEFAULT_MAX_GROUP_DEPTH,
+}
+
+/// Return default `MvtLimits`.
+@inline
+pub fn MvtLimits.default() -> MvtLimits {
+    MvtLimits {}
+}
+
+/// Options controlling `tile_to_geojson_with` and `layer_to_geojson_with`.
+@derive(Eq, Show)
+pub struct GeoJsonOptions {
+    /// Whether to inject the source MVT layer name into each feature's `"properties"` object
+    /// (skipped if the feature already carries a property with the same key).
+    pub include_layer_property: bool = true,
+    /// Property key used for the MVT layer name when `include_layer_property` is `true`.
+    pub layer_property_name: str = "_layer",
+}
+
+/// Return default `GeoJsonOptions` (`include_layer_property: true`, `layer_property_name: "_layer"`).
+@inline
+pub fn GeoJsonOptions.default() -> GeoJsonOptions {
+    GeoJsonOptions {}
+}

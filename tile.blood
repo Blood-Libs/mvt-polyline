@@ -1,0 +1,505 @@
+/// Slippy Map Tile Math (`XYZ` / `TMS`), Bing Maps Quadkeys, Web Mercator (`EPSG:3857`)
+/// projection, and MVT local tile-pixel coordinate transforms.
+///
+/// Supports zoom levels `0..=30` (`2^30 = 1_073_741_824` tiles per axis).
+/// All projection, quadkey decode, tile bounds, hierarchy, TMS flip, and pixel transforms
+/// execute with zero heap allocations.
+namespace mvt_polyline
+
+/// Maximum supported Slippy Map / Quadkey zoom level (`2^30 = 1_073_741_824` tiles per axis).
+pub const TILE_MAX_ZOOM: u8 = 30u8
+
+/// Maximum Web Mercator latitude in degrees (`atan(sinh(pi)) * 180 / pi`).
+pub const WEB_MERCATOR_MAX_LAT: f64 = 85.051_128_779_806_59
+
+/// WGS84 equatorial semi-major axis / EPSG:3857 spherical Earth radius in meters.
+pub const EARTH_RADIUS_M: f64 = 6_378_137.0
+
+/// Half-world extent in EPSG:3857 Web Mercator meters (`EARTH_RADIUS_M * PI ≈ 20_037_508.342789244`).
+pub const MERCATOR_MAX_EXTENT: f64 = 6_378_137.0 * std.f64.PI
+
+priv const DEG_TO_RAD: f64 = std.f64.PI / 180.0
+priv const RAD_TO_DEG: f64 = 180.0 / std.f64.PI
+
+/// A Slippy Map (`XYZ`) tile coordinate `(z, x, y)` where `z in 0..=30` and `x, y in 0..2^z`.
+/// `x` increases eastward from `-180°`; `y` increases southward from `+85.05112877980659°`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TileCoord {
+    /// Zoom level (`0..=30`).
+    pub z: u8,
+    /// Horizontal tile column (`0 .. 2^z`).
+    pub x: u32,
+    /// Vertical tile row (`0 .. 2^z`, top-to-bottom from North in XYZ).
+    pub y: u32,
+}
+
+/// A geographic bounding box in WGS84 decimal degrees.
+@derive(Copy, Eq, Show)
+pub struct BBox {
+    /// Western longitude bound (`min_lon`, `-180..=180`).
+    pub min_lon: f64,
+    /// Southern latitude bound (`min_lat`, `-90..=90`).
+    pub min_lat: f64,
+    /// Eastern longitude bound (`max_lon`, `-180..=180`).
+    pub max_lon: f64,
+    /// Northern latitude bound (`max_lat`, `-90..=90`).
+    pub max_lat: f64,
+}
+
+/// Eight compass directions for tile neighbor queries.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Direction {
+    N,
+    NE,
+    E,
+    SE,
+    S,
+    SW,
+    W,
+    NW,
+}
+
+/// Return the `(dlat_sign, dlon_sign)` step for `dir` (`+1` = North/East, `-1` = South/West).
+@inline
+priv fn Direction.to_step(dir: Direction) -> (i64, i64) {
+    match dir {
+        .N => (1i64, 0i64),
+        .NE => (1i64, 1i64),
+        .E => (0i64, 1i64),
+        .SE => (-1i64, 1i64),
+        .S => (-1i64, 0i64),
+        .SW => (-1i64, -1i64),
+        .W => (0i64, -1i64),
+        .NW => (1i64, -1i64),
+    }
+}
+
+/// Validate `tile` (`z <= 30`, `x < 2^z`, `y < 2^z`).
+@inline
+priv fn validate_tile(tile: TileCoord) -> () fails { TileError } {
+    if tile.z > TILE_MAX_ZOOM {
+        fail TileError.InvalidZoom { z: tile.z }
+    }
+    let dim: u32 = 1u32 << tile.z.to_u32()
+    if tile.x >= dim || tile.y >= dim {
+        fail TileError.TileOutOfBounds { z: tile.z, x: tile.x, y: tile.y }
+    }
+}
+
+/// Validate a WGS84 `(lon, lat)` pair.
+@inline
+priv fn validate_lonlat(lon: f64, lat: f64) -> () fails { TileError } {
+    if !lon.is_finite() || !lat.is_finite() || lon < -180.0 || lon > 180.0 || lat < -90.0 || lat > 90.0 {
+        fail TileError.InvalidCoordinate { lon, lat }
+    }
+}
+
+/// Construct and validate a `TileCoord` (`z <= 30`, `x < 2^z`, `y < 2^z`).
+@inline
+pub fn TileCoord.new(z: u8, x: u32, y: u32) -> TileCoord fails { TileError } {
+    let t: TileCoord = TileCoord { z, x, y }
+    validate_tile(t)?
+    t
+}
+
+/// Return `true` iff `tile` satisfies `z <= 30`, `x < 2^z`, and `y < 2^z`.
+@inline
+pub fn TileCoord.is_valid(tile: TileCoord) -> bool {
+    if tile.z > TILE_MAX_ZOOM {
+        return false
+    }
+    let dim: u32 = 1u32 << tile.z.to_u32()
+    tile.x < dim && tile.y < dim
+}
+
+/// Return the number of tiles along each axis (`2^z`) for `tile.z <= 30`.
+@inline
+pub fn TileCoord.grid_size(tile: TileCoord) -> u32 fails { TileError } {
+    if tile.z > TILE_MAX_ZOOM {
+        fail TileError.InvalidZoom { z: tile.z }
+    }
+    1u32 << tile.z.to_u32()
+}
+
+/// Return the center coordinate of `b`.
+@inline
+pub fn BBox.center(b: BBox) -> Coord {
+    Coord {
+        lat: (b.min_lat + b.max_lat) * 0.5,
+        lon: (b.min_lon + b.max_lon) * 0.5,
+    }
+}
+
+/// Return `true` iff `(lon, lat)` falls inside `b` (inclusive bounds).
+@inline
+pub fn BBox.contains(b: BBox, lon: f64, lat: f64) -> bool {
+    lon >= b.min_lon && lon <= b.max_lon && lat >= b.min_lat && lat <= b.max_lat
+}
+
+// ---------------------------------------------------------------------------
+// Web Mercator EPSG:3857 Projection (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Project WGS84 `(lon, lat)` in decimal degrees into Web Mercator (`EPSG:3857`) meters `(mx, my)`.
+/// Latitudes beyond `±WEB_MERCATOR_MAX_LAT` (`±85.05112877980659°`) are clamped to Web Mercator limits.
+/// Executes with zero heap allocations.
+@inline
+pub fn lonlat_to_mercator(lon: f64, lat: f64) -> (f64, f64) fails { TileError } {
+    validate_lonlat(lon, lat)?
+    let lat_c: f64 = lat.clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT)
+    let mx: f64 = EARTH_RADIUS_M * lon * DEG_TO_RAD
+    let sin_lat: f64 = (lat_c * DEG_TO_RAD).sin()
+    let my: f64 = 0.5 * EARTH_RADIUS_M * ((1.0 + sin_lat) / (1.0 - sin_lat)).ln()
+    (mx, my)
+}
+
+/// Inverse-project Web Mercator (`EPSG:3857`) meters `(mx, my)` into WGS84 `(lon, lat)` degrees.
+/// Rejects non-finite (`NaN`/`Inf`) inputs. Executes with zero heap allocations.
+@inline
+pub fn mercator_to_lonlat(mx: f64, my: f64) -> (f64, f64) fails { TileError } {
+    if !mx.is_finite() || !my.is_finite() {
+        fail TileError.InvalidMercatorCoord { mx, my }
+    }
+    let lon: f64 = (mx / EARTH_RADIUS_M) * RAD_TO_DEG
+    let lat: f64 = (my / EARTH_RADIUS_M).sinh().atan() * RAD_TO_DEG
+    (lon, lat)
+}
+
+// ---------------------------------------------------------------------------
+// Slippy Map Tile Conversions & Bounds (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Convert WGS84 `(lon, lat)` degrees to the Slippy Map `TileCoord` at zoom `z` (`0..=30`).
+/// Clamps latitude to `±WEB_MERCATOR_MAX_LAT`. Executes with zero heap allocations.
+@inline
+pub fn lonlat_to_tile(lon: f64, lat: f64, z: u8) -> TileCoord fails { TileError } {
+    if z > TILE_MAX_ZOOM {
+        fail TileError.InvalidZoom { z }
+    }
+    validate_lonlat(lon, lat)?
+    if z == 0u8 {
+        return TileCoord { z: 0u8, x: 0u32, y: 0u32 }
+    }
+    let dim: u32 = 1u32 << z.to_u32()
+    let nf: f64 = dim.to_f64()
+    let max_idx: f64 = (dim - 1u32).to_f64()
+
+    let x_f: f64 = ((lon + 180.0) / 360.0) * nf
+    let x: u32 = x_f.floor().clamp(0.0, max_idx).to_u32()
+
+    let lat_c: f64 = lat.clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT)
+    let sin_lat: f64 = (lat_c * DEG_TO_RAD).sin()
+    let y_norm: f64 = 0.5 - ((1.0 + sin_lat) / (1.0 - sin_lat)).ln() / (4.0 * std.f64.PI)
+    let y: u32 = (y_norm * nf).floor().clamp(0.0, max_idx).to_u32()
+
+    TileCoord { z, x, y }
+}
+
+/// Convert a vertical tile edge `y_edge` (`0..=2^z`) at grid size `nf = 2^z` to latitude in degrees.
+@inline
+priv fn tile_y_edge_to_lat(y_edge: u32, nf: f64) -> f64 {
+    let n: f64 = std.f64.PI * (1.0 - 2.0 * y_edge.to_f64() / nf)
+    n.sinh().atan() * RAD_TO_DEG
+}
+
+/// Return the WGS84 geographic `BBox` (`min_lon`, `min_lat`, `max_lon`, `max_lat`) of `tile`.
+/// Executes with zero heap allocations.
+@inline
+pub fn tile_bounds_wgs84(tile: TileCoord) -> BBox fails { TileError } {
+    validate_tile(tile)?
+    let nf: f64 = (1u32 << tile.z.to_u32()).to_f64()
+    let min_lon: f64 = (tile.x.to_f64() / nf) * 360.0 - 180.0
+    let max_lon: f64 = ((tile.x + 1u32).to_f64() / nf) * 360.0 - 180.0
+    let max_lat: f64 = tile_y_edge_to_lat(tile.y, nf)
+    let min_lat: f64 = tile_y_edge_to_lat(tile.y + 1u32, nf)
+    BBox { min_lon, min_lat, max_lon, max_lat }
+}
+
+/// Return the Web Mercator (`EPSG:3857`) meter bounds `(min_x, min_y, max_x, max_y)` of `tile`.
+/// Executes with zero heap allocations.
+@inline
+pub fn tile_bounds_mercator(tile: TileCoord) -> (f64, f64, f64, f64) fails { TileError } {
+    validate_tile(tile)?
+    let nf: f64 = (1u32 << tile.z.to_u32()).to_f64()
+    let tile_span: f64 = (2.0 * MERCATOR_MAX_EXTENT) / nf
+    let min_x: f64 = -MERCATOR_MAX_EXTENT + tile.x.to_f64() * tile_span
+    let max_x: f64 = -MERCATOR_MAX_EXTENT + (tile.x + 1u32).to_f64() * tile_span
+    let max_y: f64 = MERCATOR_MAX_EXTENT - tile.y.to_f64() * tile_span
+    let min_y: f64 = MERCATOR_MAX_EXTENT - (tile.y + 1u32).to_f64() * tile_span
+    (min_x, min_y, max_x, max_y)
+}
+
+// ---------------------------------------------------------------------------
+// Bing Maps Quadkey Bijection via Direct Morton Interleaving
+// ---------------------------------------------------------------------------
+
+/// Spread the 32 bits of `v` into even bit positions of a `u64` (magic-bits Morton spread).
+@inline
+@overflow(wrap)
+priv fn spread_u32_to_u64(v: u32) -> u64 {
+    let x: u64 = v.to_u64()
+    x = (x | (x << 16u64)) & 0x0000_FFFF_0000_FFFFu64
+    x = (x | (x << 8u64)) & 0x00FF_00FF_00FF_00FFu64
+    x = (x | (x << 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+    x = (x | (x << 2u64)) & 0x3333_3333_3333_3333u64
+    x = (x | (x << 1u64)) & 0x5555_5555_5555_5555u64
+    x
+}
+
+/// Compact even bit positions of a `u64` back into a `u32` (magic-bits Morton squash).
+@inline
+@overflow(wrap)
+priv fn compact_u64_to_u32(v: u64) -> u32 {
+    let x: u64 = v & 0x5555_5555_5555_5555u64
+    x = (x | (x >> 1u64)) & 0x3333_3333_3333_3333u64
+    x = (x | (x >> 2u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+    x = (x | (x >> 4u64)) & 0x00FF_00FF_00FF_00FFu64
+    x = (x | (x >> 8u64)) & 0x0000_FFFF_0000_FFFFu64
+    x = (x | (x >> 16u64)) & 0x0000_0000_FFFF_FFFFu64
+    x.to_u32()
+}
+
+/// Interleave `(x, y)` into Bing Maps Quadkey Morton order (`x` in even bits, `y` in odd bits).
+@inline
+priv fn morton_interleave(x: u32, y: u32) -> u64 {
+    spread_u32_to_u64(x) | (spread_u32_to_u64(y) << 1u64)
+}
+
+/// Deinterleave a Bing Maps Quadkey Morton integer back into `(x, y)`.
+@inline
+priv fn morton_deinterleave(m: u64) -> (u32, u32) {
+    (compact_u64_to_u32(m), compact_u64_to_u32(m >> 1u64))
+}
+
+/// Encode `tile` into its `2 * z`-bit Morton Quadkey integer (zero allocations).
+@inline
+pub fn tile_to_morton(tile: TileCoord) -> u64 fails { TileError } {
+    validate_tile(tile)?
+    morton_interleave(tile.x, tile.y)
+}
+
+/// Decode a `2 * z`-bit Morton Quadkey integer into a `TileCoord` at zoom `z` (zero allocations).
+@inline
+pub fn morton_to_tile(morton: u64, z: u8) -> TileCoord fails { TileError } {
+    if z > TILE_MAX_ZOOM {
+        fail TileError.InvalidZoom { z }
+    }
+    let (x, y) = morton_deinterleave(morton)
+    let dim: u32 = 1u32 << z.to_u32()
+    if x >= dim || y >= dim {
+        fail TileError.TileOutOfBounds { z, x, y }
+    }
+    TileCoord { z, x, y }
+}
+
+/// Write `tile`'s Bing Maps Quadkey ASCII digits (`'0'..='3'`) into `out[0..z]`.
+/// Returns `z` (bytes written). Executes with zero heap allocations for all `z in 0..=30`.
+@inline
+pub fn tile_to_quadkey_buf(tile: TileCoord, mut out: [u8]) -> u64 fails { TileError } {
+    validate_tile(tile)?
+    let z: u64 = tile.z.to_u64()
+    if out.len() < z {
+        fail TileError.BufferTooSmall { need: z, have: out.len() }
+    }
+    if z == 0u64 {
+        return 0u64
+    }
+    let morton: u64 = morton_interleave(tile.x, tile.y)
+    let shift: u64 = (z - 1u64) * 2u64
+    for i in 0u64..z {
+        let digit: u8 = ((morton >> shift) & 3u64).to_u8()
+        out[i] = 48u8 + digit
+        if shift >= 2u64 {
+            shift -= 2u64
+        }
+    }
+    z
+}
+
+/// Encode `tile` into its Bing Maps Quadkey string (`'0'..='3'`, length `tile.z`).
+pub fn tile_to_quadkey(tile: TileCoord) -> str fails { TileError } {
+    let buf: [u8; 30] = [0u8; 30]
+    let n: u64 = tile_to_quadkey_buf(tile, mut buf)?
+    std.text.from_utf8_slice(buf[0u64..n]) catch {
+        std.Malformed { .. } => fail TileError.InvalidQuadkeyByte { byte: 0u8, idx: 0u64 },
+    }
+}
+
+/// Decode a Bing Maps Quadkey byte slice (`'0'..='3'`, length `0..=30`) into a `TileCoord`.
+/// Guaranteed zero heap allocations (`@budget(max_heap_allocs: 0)`).
+@inline
+pub fn quadkey_bytes_to_tile(qk: [u8]) -> TileCoord fails { TileError } {
+    let z: u64 = qk.len()
+    if z > TILE_MAX_ZOOM.to_u64() {
+        fail TileError.InvalidQuadkeyLength { len: z, max: TILE_MAX_ZOOM.to_u64() }
+    }
+    let morton: u64 = 0u64
+    for i in 0u64..z {
+        let ch: u8 = qk[i]
+        if ch < 48u8 || ch > 51u8 {
+            fail TileError.InvalidQuadkeyByte { byte: ch, idx: i }
+        }
+        morton = (morton << 2u64) | (ch - 48u8).to_u64()
+    }
+    let (x, y) = morton_deinterleave(morton)
+    TileCoord { z: z.to_u8(), x, y }
+}
+
+/// Decode a Bing Maps Quadkey string (`'0'..='3'`, length `0..=30`) into a `TileCoord`.
+/// Guaranteed zero heap allocations (`@budget(max_heap_allocs: 0)`).
+@inline
+pub fn quadkey_to_tile(qk: str) -> TileCoord fails { TileError } {
+    let bytes: [u8] = qk
+    quadkey_bytes_to_tile(bytes)?
+}
+
+// ---------------------------------------------------------------------------
+// Tile Hierarchy, Neighbors & XYZ <-> TMS Flip
+// ---------------------------------------------------------------------------
+
+/// Return the parent tile at `z - 1`, or `.None` for the root tile `(0, 0, 0)`. Zero allocations.
+@inline
+pub fn tile_parent(tile: TileCoord) -> Option<TileCoord> fails { TileError } {
+    validate_tile(tile)?
+    if tile.z == 0u8 {
+        return .None
+    }
+    .Some(TileCoord {
+        z: tile.z - 1u8,
+        x: tile.x >> 1u32,
+        y: tile.y >> 1u32,
+    })
+}
+
+/// Return the 4 child tiles at `z + 1` in Quadkey order `[NW ('0'), NE ('1'), SW ('2'), SE ('3')]`.
+/// Fails with `InvalidZoom` if `tile.z == 30`. Zero allocations.
+@inline
+pub fn tile_children(tile: TileCoord) -> [TileCoord; 4] fails { TileError } {
+    validate_tile(tile)?
+    if tile.z >= TILE_MAX_ZOOM {
+        fail TileError.InvalidZoom { z: tile.z + 1u8 }
+    }
+    let nz: u8 = tile.z + 1u8
+    let bx: u32 = tile.x << 1u32
+    let by: u32 = tile.y << 1u32
+    [
+        TileCoord { z: nz, x: bx, y: by },
+        TileCoord { z: nz, x: bx + 1u32, y: by },
+        TileCoord { z: nz, x: bx, y: by + 1u32 },
+        TileCoord { z: nz, x: bx + 1u32, y: by + 1u32 },
+    ]
+}
+
+/// Return the neighboring tile in compass direction `dir`, wrapping horizontally across `±180°`
+/// (`x mod 2^z`) and returning `.None` past the northern (`y = 0`) or southern (`y = 2^z - 1`) edges.
+/// Zero allocations.
+@inline
+pub fn tile_neighbor(tile: TileCoord, dir: Direction) -> Option<TileCoord> fails { TileError } {
+    validate_tile(tile)?
+    let dim: u32 = 1u32 << tile.z.to_u32()
+    let (dlat, dlon) = dir.to_step()
+    // Slippy `y` grows southward, so North (`dlat > 0`) decrements `y`.
+    let ny: u32 = if dlat > 0i64 {
+        if tile.y == 0u32 { return .None }
+        tile.y - 1u32
+    } else if dlat < 0i64 {
+        if tile.y + 1u32 >= dim { return .None }
+        tile.y + 1u32
+    } else {
+        tile.y
+    }
+    let nx: u32 = if dlon < 0i64 {
+        if tile.x == 0u32 { dim - 1u32 } else { tile.x - 1u32 }
+    } else if dlon > 0i64 {
+        if tile.x + 1u32 >= dim { 0u32 } else { tile.x + 1u32 }
+    } else {
+        tile.x
+    }
+    .Some(TileCoord { z: tile.z, x: nx, y: ny })
+}
+
+priv fn push_unique_tile(mut out: Vec<TileCoord>, origin: TileCoord, cand: TileCoord) {
+    if cand == origin {
+        return
+    }
+    for i in 0u64..out.len() {
+        if out[i] == cand {
+            return
+        }
+    }
+    out.push(cand)
+}
+
+/// Return all distinct valid neighbors of `tile` in clockwise order (`N, NE, E, SE, S, SW, W, NW`),
+/// wrapping horizontally across `±180°`, omitting out-of-bounds north/south tiles, and deduplicating
+/// wraparound at `z <= 1`.
+pub fn tile_neighbors(tile: TileCoord) -> Vec<TileCoord> fails { TileError } {
+    validate_tile(tile)?
+    let out: Vec<TileCoord> = Vec.with_capacity<TileCoord>(8u64)
+    if tile.z == 0u8 {
+        return out
+    }
+    let dirs: [Direction; 8] = [.N, .NE, .E, .SE, .S, .SW, .W, .NW]
+    for d in dirs {
+        if tile_neighbor(tile, d)? is .Some(nb) {
+            push_unique_tile(mut out, tile, nb)
+        }
+    }
+    out
+}
+
+/// Convert between Slippy Map `XYZ` (top-left origin) and OSGeo `TMS` (bottom-left origin)
+/// by flipping `y -> (2^z - 1) - y`. Involution (`tms_flip_y(tms_flip_y(t)) == t`). Zero allocations.
+@inline
+pub fn tms_flip_y(tile: TileCoord) -> TileCoord fails { TileError } {
+    validate_tile(tile)?
+    let max_y: u32 = (1u32 << tile.z.to_u32()) - 1u32
+    TileCoord { z: tile.z, x: tile.x, y: max_y - tile.y }
+}
+
+// ---------------------------------------------------------------------------
+// MVT Local Tile-Pixel Coordinate Bridge (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Project WGS84 `(lon, lat)` degrees into integer local pixel coordinates `(px, py)` relative to
+/// `tile` with coordinate `extent` (typically `4096` for MVT v2.1).
+/// Values outside `[0, extent]` are preserved to support MVT tile buffers.
+/// Executes with zero heap allocations.
+@inline
+pub fn lonlat_to_tile_pixel(lon: f64, lat: f64, tile: TileCoord, extent: u32) -> (i64, i64) fails { TileError } {
+    validate_tile(tile)?
+    validate_lonlat(lon, lat)?
+    if extent == 0u32 {
+        fail TileError.InvalidExtent { extent }
+    }
+    let nf: f64 = (1u32 << tile.z.to_u32()).to_f64()
+    let ef: f64 = extent.to_f64()
+
+    let fx: f64 = ((lon + 180.0) / 360.0) * nf
+    let lat_c: f64 = lat.clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT)
+    let sin_lat: f64 = (lat_c * DEG_TO_RAD).sin()
+    let fy: f64 = (0.5 - ((1.0 + sin_lat) / (1.0 - sin_lat)).ln() / (4.0 * std.f64.PI)) * nf
+
+    let px: i64 = ((fx - tile.x.to_f64()) * ef).round().to_i64()
+    let py: i64 = ((fy - tile.y.to_f64()) * ef).round().to_i64()
+    (px, py)
+}
+
+/// Inverse-project integer MVT local tile-pixel coordinates `(px, py)` (which may lie outside
+/// `[0, extent]` for buffered geometries) back into WGS84 `(lon, lat)` decimal degrees.
+/// Executes with zero heap allocations.
+@inline
+pub fn tile_pixel_to_lonlat(px: i64, py: i64, tile: TileCoord, extent: u32) -> (f64, f64) fails { TileError } {
+    validate_tile(tile)?
+    if extent == 0u32 {
+        fail TileError.InvalidExtent { extent }
+    }
+    let nf: f64 = (1u32 << tile.z.to_u32()).to_f64()
+    let ef: f64 = extent.to_f64()
+
+    let lon: f64 = ((tile.x.to_f64() + px.to_f64() / ef) / nf) * 360.0 - 180.0
+    let y_frac: f64 = tile.y.to_f64() + py.to_f64() / ef
+    let merc_y: f64 = std.f64.PI * (1.0 - 2.0 * y_frac / nf)
+    let lat: f64 = merc_y.sinh().atan() * RAD_TO_DEG
+    (lon, lat)
+}

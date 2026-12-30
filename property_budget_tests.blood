@@ -1,0 +1,342 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for hot-path Polyline validators,
+/// Web Mercator / Slippy Tile / Quadkey math, plus `std.Tape` property & fuzz suites.
+namespace mvt_polyline
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_polyline_and_tile_happy() -> bool fails { TileError } {
+    // 1. Zero-alloc polyline validators (precision 5, 6, and invalid inputs)
+    let ok5: bool = is_valid_polyline("_p~iF~ps|U_ulLnnqC_mqNvxq`@", 5u32)
+    let ok6: bool = is_valid_polyline("_izlhA~rlgdF_{geC~ywl@_kwzCn`{nI", 6u32)
+    let bad_byte: bool = !is_valid_polyline("_p~iF!bad", 5u32)
+    let bad_trunc: bool = !is_valid_polyline("_ibE_seK_seK", 5u32)
+    let bad_prec: bool = !is_valid_polyline("??", 0u32)
+
+    // 2. Zero-alloc Slippy Tile, Web Mercator, Quadkey, Hierarchy, TMS, Pixel bridge
+    let t: TileCoord = lonlat_to_tile(-46.633308, -23.550520, 12u8)?
+    let (mx, my) = lonlat_to_mercator(-46.633308, -23.550520)?
+    let (lon_rt, lat_rt) = mercator_to_lonlat(mx, my)?
+    let qk_tile: TileCoord = quadkey_to_tile("213")?
+    let bb: BBox = tile_bounds_wgs84(qk_tile)?
+    let parent: Option<TileCoord> = tile_parent(qk_tile)?
+    let kids: [TileCoord; 4] = tile_children(qk_tile)?
+    let flipped: TileCoord = tms_flip_y(qk_tile)?
+    let (px, py) = lonlat_to_tile_pixel(-46.633308, -23.550520, t, 4096u32)?
+    let (plon, plat) = tile_pixel_to_lonlat(px, py, t, 4096u32)?
+
+    let buf: [u8; 30] = [0u8; 30]
+    let qk_len: u64 = tile_to_quadkey_buf(qk_tile, mut buf)?
+
+    ok5
+        && ok6
+        && bad_byte
+        && bad_trunc
+        && bad_prec
+        && t == TileCoord { z: 12u8, x: 1517u32, y: 2323u32 }
+        && qk_tile == TileCoord { z: 3u8, x: 3u32, y: 5u32 }
+        && qk_len == 3u64
+        && buf[0u64] == 50u8 && buf[1u64] == 49u8 && buf[2u64] == 51u8
+        && bb.min_lon < bb.max_lon
+        && parent == .Some(TileCoord { z: 2u8, x: 1u32, y: 2u32 })
+        && kids[0u64].z == 4u8
+        && flipped.y == 2u32
+        && (lon_rt + 46.633308) > -1e-6 && (lat_rt + 23.550520) > -1e-6
+        && plon >= -180.0 && plat >= -90.0
+}
+
+test "budget: is_valid_polyline, lonlat_to_tile, lonlat_to_mercator, and quadkey_to_tile execute with 0 heap allocs" {
+    assert zero_alloc_polyline_and_tile_happy()?
+}
+
+// ---------------------------------------------------------------------------
+// `std.Tape` Generators
+// ---------------------------------------------------------------------------
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_ascii_str(mut t: std.Tape, max_len: u64) -> str {
+    let alpha: [u8] = "abcXYZ0123_-."
+    let n: u64 = 1u64 + t.pick(max_len)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        b.push_byte(alpha[t.pick(alpha.len())])
+    }
+    b.to_str() ?? "a"
+}
+
+priv fn draw_mvt_value(mut t: std.Tape) -> MvtValue {
+    let kind: u64 = t.pick(7u64)
+    if kind == 0u64 {
+        .String(draw_ascii_str(mut t, 10u64))
+    } else if kind == 1u64 {
+        let n: i32 = t.pick(2000u64).to_i32() - 1000i32
+        .Float(n.to_f32() * 0.25f32)
+    } else if kind == 2u64 {
+        let n: i64 = t.pick(20000u64).to_i64() - 10000i64
+        .Double(n.to_f64() * 0.125)
+    } else if kind == 3u64 {
+        .Int(t.pick(200000u64).to_i64() - 100000i64)
+    } else if kind == 4u64 {
+        .UInt(t.pick(200000u64))
+    } else if kind == 5u64 {
+        .SInt(t.pick(200000u64).to_i64() - 100000i64)
+    } else {
+        .Bool(t.pick(2u64) == 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property Tests
+// ---------------------------------------------------------------------------
+
+test "property: Polyline 5 & 6 round-trip within 1e-5 / 1e-6 and exact validator parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let count: u64 = t.pick(12u64)
+        let coords: Vec<Coord> = Vec.with_capacity<Coord>(count)
+        for _ in 0u64..count {
+            // Draw microdegree coordinates across the full [-90, 90] x [-180, 180] globe
+            let lat: f64 = (t.pick(180_000_001u64).to_i64() - 90_000_000i64).to_f64() / 1_000_000.0
+            let lon: f64 = (t.pick(360_000_001u64).to_i64() - 180_000_000i64).to_f64() / 1_000_000.0
+            coords.push(Coord { lat, lon })
+        }
+
+        // Precision 5: within 0.5e-5 (< 1e-5)
+        let enc5: str = encode_polyline5(coords)?
+        assert is_valid_polyline5(enc5)
+        let dec5: Vec<Coord> = decode_polyline5(enc5)?
+        assert dec5.len() == count
+        for i in 0u64..count {
+            assert abs_f64(dec5[i].lat - coords[i].lat) <= 1e-5
+            assert abs_f64(dec5[i].lon - coords[i].lon) <= 1e-5
+        }
+        assert encode_polyline5(dec5)? == enc5
+
+        // Precision 6: exact within 1e-6 (here exact microdegrees -> within 1e-9)
+        let enc6: str = encode_polyline6(coords)?
+        assert is_valid_polyline6(enc6)
+        let dec6: Vec<Coord> = decode_polyline6(enc6)?
+        assert dec6.len() == count
+        for i in 0u64..count {
+            assert abs_f64(dec6[i].lat - coords[i].lat) <= 1e-6
+            assert abs_f64(dec6[i].lon - coords[i].lon) <= 1e-6
+        }
+        assert encode_polyline6(dec6)? == enc6
+    }
+}
+
+test "property: TileCoord <-> Quadkey bijection, Mercator round-trip, and TMS involution" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        let z: u8 = t.pick(31u64).to_u8()
+        let dim: u64 = 1u64 << z.to_u64()
+        let x: u32 = t.pick(dim).to_u32()
+        let y: u32 = t.pick(dim).to_u32()
+        let tile: TileCoord = TileCoord.new(z, x, y)?
+
+        // Quadkey bijection
+        let qk: str = tile_to_quadkey(tile)?
+        assert qk.len() == z.to_u64()
+        assert quadkey_to_tile(qk)? == tile
+
+        // Morton bijection
+        assert morton_to_tile(tile_to_morton(tile)?, z)? == tile
+
+        // TMS Y-flip involution
+        assert tms_flip_y(tms_flip_y(tile)?)? == tile
+
+        // Parent / child consistency
+        if z < 30u8 {
+            let kids: [TileCoord; 4] = tile_children(tile)?
+            for ki in 0u64..4u64 {
+                assert tile_parent(kids[ki])? == .Some(tile)
+            }
+        }
+
+        // Web Mercator round-trip within ±85°
+        let lon: f64 = (t.pick(360_000u64).to_i64() - 180_000i64).to_f64() / 1000.0
+        let lat: f64 = (t.pick(170_000u64).to_i64() - 85_000i64).to_f64() / 1000.0
+        let (mx, my) = lonlat_to_mercator(lon, lat)?
+        let (lon2, lat2) = mercator_to_lonlat(mx, my)?
+        assert abs_f64(lon2 - lon) < 1e-8
+        assert abs_f64(lat2 - lat) < 1e-8
+    }
+}
+
+test "property: encode_tile -> decode_tile lossless round-trip (features, tags, geometries, holes)" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let key_pool: [str; 6] = ["name", "class", "rank", "flag", "score", "code"]
+
+    for _ in 0u64..12u64 {
+        let num_layers: u64 = 1u64 + t.pick(3u64)
+        let layers: Vec<Layer> = Vec.with_capacity<Layer>(num_layers)
+        for li in 0u64..num_layers {
+            let num_feats: u64 = 1u64 + t.pick(4u64)
+            let feats: Vec<Feature> = Vec.with_capacity<Feature>(num_feats)
+            for fi in 0u64..num_feats {
+                let id: Option<u64> = if t.pick(2u64) == 0u64 { .None } else { .Some(t.pick(10_000u64)) }
+                let ntags: u64 = t.pick(5u64)
+                let tags: Vec<(str, MvtValue)> = Vec.with_capacity<(str, MvtValue)>(ntags)
+                for _ in 0u64..ntags {
+                    let k: str = key_pool[t.pick(6u64)].clone()
+                    let v: MvtValue = draw_mvt_value(mut t)
+                    tags.push((k, move v))
+                }
+
+                let gkind: u64 = t.pick(3u64)
+                let geom: MvtGeometry = if gkind == 0u64 {
+                    let npts: u64 = 1u64 + t.pick(4u64)
+                    let pts: Vec<PointI> = Vec.with_capacity<PointI>(npts)
+                    for _ in 0u64..npts {
+                        let px: i32 = t.pick(4096u64).to_i32() - 64i32
+                        let py: i32 = t.pick(4096u64).to_i32() - 64i32
+                        pts.push(PointI.new(px, py))
+                    }
+                    .Points(move pts)
+                } else if gkind == 1u64 {
+                    let nlines: u64 = 1u64 + t.pick(2u64)
+                    let lines: Vec<Vec<PointI>> = Vec.with_capacity<Vec<PointI>>(nlines)
+                    for _ in 0u64..nlines {
+                        let npts: u64 = 2u64 + t.pick(4u64)
+                        let line: Vec<PointI> = Vec.with_capacity<PointI>(npts)
+                        for _ in 0u64..npts {
+                            let px: i32 = t.pick(4096u64).to_i32()
+                            let py: i32 = t.pick(4096u64).to_i32()
+                            line.push(PointI.new(px, py))
+                        }
+                        lines.push(move line)
+                    }
+                    .LineStrings(move lines)
+                } else {
+                    // Valid CW exterior rectangle + optional CCW interior hole
+                    let x0: i32 = t.pick(2000u64).to_i32()
+                    let y0: i32 = t.pick(2000u64).to_i32()
+                    let w: i32 = 100i32 + t.pick(1000u64).to_i32()
+                    let h: i32 = 100i32 + t.pick(1000u64).to_i32()
+                    let ext: Vec<PointI> = [
+                        PointI.new(x0, y0),
+                        PointI.new(x0 + w, y0),
+                        PointI.new(x0 + w, y0 + h),
+                        PointI.new(x0, y0 + h),
+                    ]
+                    let holes: Vec<Vec<PointI>> = Vec.new<Vec<PointI>>()
+                    if t.pick(2u64) == 1u64 {
+                        let hx0: i32 = x0 + 10i32
+                        let hy0: i32 = y0 + 10i32
+                        let hx1: i32 = x0 + w - 10i32
+                        let hy1: i32 = y0 + h - 10i32
+                        holes.push([
+                            PointI.new(hx0, hy0),
+                            PointI.new(hx0, hy1),
+                            PointI.new(hx1, hy1),
+                            PointI.new(hx1, hy0),
+                        ])
+                    }
+                    .Polygons([PolygonI { exterior: move ext, interiors: move holes }])
+                }
+
+                let gt: GeomType = geom.geom_type()
+                let _ = fi
+                feats.push(Feature { id, tags, geom_type: gt, geometry: move geom })
+            }
+            layers.push(Layer {
+                version: 2u32,
+                name: "layer_${li}",
+                features: move feats,
+                keys: [],
+                values: [],
+                extent: 4096u32,
+            })
+        }
+
+        let tile: Tile = Tile { layers: move layers }
+        let wire: Vec<u8> = encode_tile(tile)?
+        let dec: Tile = decode_tile(wire.view_of())?
+
+        assert dec.layers.len() == tile.layers.len()
+        for li in 0u64..tile.layers.len() {
+            assert dec.layers[li].name == tile.layers[li].name
+            assert dec.layers[li].version == tile.layers[li].version
+            assert dec.layers[li].extent == tile.layers[li].extent
+            assert dec.layers[li].features == tile.layers[li].features
+        }
+        // Encoded wire is deterministic on re-encode
+        assert encode_tile(dec)? == wire
+        // GeoJSON bridge always produces valid JSON
+        let gj: str = tile_to_geojson(dec, TileCoord { z: 4u8, x: 5u32, y: 6u32 })?
+        assert std.json.Value.parse(gj)?.is_object()
+    }
+}
+
+test "fuzz: arbitrary bytes never trap in decode_tile, decode_geometry, or decode_polyline" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tight_limits: MvtLimits = MvtLimits {
+        max_layers: 32u64,
+        max_features_per_layer: 256u64,
+        max_keys_per_layer: 256u64,
+        max_values_per_layer: 256u64,
+        max_tags_per_feature: 256u64,
+        max_geometry_cmds: 512u64,
+        max_group_depth: 8u64,
+    }
+
+    for _ in 0u64..32u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 96u64)
+        let slice: [u8] = raw.view_of()
+
+        // 1. Fuzz decode_tile_with_limits (including wire-prefixed bytes with tag 0x1a)
+        let rt: Result<Tile, MvtError> = try decode_tile_with_limits(slice, tight_limits)
+        assert rt.is_ok() || rt.is_err()
+
+        let prefixed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slice.len() + 2u64)
+        prefixed.push_byte(0x1au8)
+        prefixed.push_byte(slice.len().to_u8())
+        prefixed.push_bytes(slice)
+        let rt2: Result<Tile, MvtError> = try decode_tile_with_limits(prefixed.view_of(), tight_limits)
+        assert rt2.is_ok() || rt2.is_err()
+
+        // 2. Fuzz decode_geometry over all 4 GeomTypes
+        let ncmds: u64 = t.pick(24u64)
+        let cmds: Vec<u32> = Vec.with_capacity<u32>(ncmds)
+        for _ in 0u64..ncmds {
+            let pick_mode: u64 = t.pick(4u64)
+            let v: u32 = if pick_mode == 0u64 {
+                t.pick(64u64).to_u32()
+            } else if pick_mode == 1u64 {
+                0xFFFF_FFFFu32 - t.pick(16u64).to_u32()
+            } else {
+                t.pick(1000u64).to_u32()
+            }
+            cmds.push(v)
+        }
+        let gts: [GeomType; 4] = [.Unknown, .Point, .LineString, .Polygon]
+        for gt in gts {
+            let rg: Result<MvtGeometry, MvtError> = try decode_geometry_with_limits(gt, cmds.view_of(), tight_limits)
+            assert rg.is_ok() || rg.is_err()
+        }
+
+        // 3. Fuzz decode_polyline_bytes + verify exact zero-alloc validator parity!
+        let rp5: Result<Vec<Coord>, PolylineError> = try decode_polyline_bytes(slice, 5u32)
+        assert is_valid_polyline_bytes(slice, 5u32) == rp5.is_ok()
+        let rp6: Result<Vec<Coord>, PolylineError> = try decode_polyline_bytes(slice, 6u32)
+        assert is_valid_polyline_bytes(slice, 6u32) == rp6.is_ok()
+
+        // 4. Fuzz quadkey_bytes_to_tile
+        let rq: Result<TileCoord, TileError> = try quadkey_bytes_to_tile(slice)
+        assert rq.is_ok() || rq.is_err()
+    }
+}

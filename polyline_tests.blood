@@ -1,0 +1,213 @@
+/// Comprehensive unit & upstream parity tests for Google Encoded Polyline (precision 5, 6, 1..=11).
+/// Covers all official Google documentation vectors and `georust/polyline` test cases plus strict
+/// validation of out-of-range ASCII bytes, truncation, overflow, half-away-from-zero rounding, and NaN/Inf.
+namespace mvt_polyline
+
+priv fn approx_eq_f64(a: f64, b: f64, eps: f64) -> bool {
+    let diff: f64 = a - b
+    let abs_d: f64 = if diff < 0.0 { -diff } else { diff }
+    abs_d <= eps
+}
+
+test "polyline5: official Google example and georust/polyline vectors" {
+    // Official Google Maps documentation example:
+    // (38.5, -120.2), (40.7, -120.95), (43.252, -126.453) -> "_p~iF~ps|U_ulLnnqC_mqNvxq`@"
+    let coords: [Coord; 3] = [
+        Coord.lat_lon(38.5, -120.2),
+        Coord.lat_lon(40.7, -120.95),
+        Coord.lat_lon(43.252, -126.453),
+    ]
+    let expected: str = "_p~iF~ps|U_ulLnnqC_mqNvxq`@"
+    let encoded: str = encode_polyline5(coords)?
+    assert encoded == expected
+    assert encode_polyline(coords, 5u32)? == expected
+    assert is_valid_polyline5(expected)
+    assert count_polyline_coords(expected, 5u32)? == 3u64
+
+    let decoded: Vec<Coord> = decode_polyline5(expected)?
+    assert decoded.len() == 3u64
+    assert decoded[0u64] == coords[0u64]
+    assert decoded[1u64] == coords[1u64]
+    assert decoded[2u64] == coords[2u64]
+
+    // georust/polyline precision5 second vector: (lat=1.0, lon=2.0), (lat=3.0, lon=4.0)
+    let c2: [Coord; 2] = [Coord.lon_lat(2.0, 1.0), Coord.lon_lat(4.0, 3.0)]
+    let e2: str = "_ibE_seK_seK_seK"
+    assert encode_polyline5(c2)? == e2
+    let d2: Vec<Coord> = decode_polyline5(e2)?
+    assert d2.len() == 2u64
+    assert d2[0u64] == c2[0u64]
+    assert d2[1u64] == c2[1u64]
+}
+
+test "polyline6: OSRM / Valhalla / Mapbox precision-6 vectors from georust/polyline" {
+    let c1: [Coord; 2] = [Coord.lon_lat(2.0, 1.0), Coord.lon_lat(4.0, 3.0)]
+    let e1: str = "_c`|@_gayB_gayB_gayB"
+    assert encode_polyline6(c1)? == e1
+    assert decode_polyline6(e1)?.len() == 2u64
+    assert decode_polyline6(e1)?[0u64] == c1[0u64]
+    assert decode_polyline6(e1)?[1u64] == c1[1u64]
+
+    let c2: [Coord; 3] = [
+        Coord.lat_lon(38.5, -120.2),
+        Coord.lat_lon(40.7, -120.95),
+        Coord.lat_lon(43.252, -126.453),
+    ]
+    let e2: str = "_izlhA~rlgdF_{geC~ywl@_kwzCn`{nI"
+    assert encode_polyline6(c2)? == e2
+    assert is_valid_polyline6(e2)
+    let d2: Vec<Coord> = decode_polyline6(e2)?
+    assert d2.len() == 3u64
+    assert d2[0u64] == c2[0u64]
+    assert d2[1u64] == c2[1u64]
+    assert d2[2u64] == c2[2u64]
+}
+
+test "polyline: rounding_error and half-away-from-zero ties" {
+    // Upstream georust/polyline `rounding_error`:
+    let poly: str = "cr_iI}co{@?dB"
+    let input: [Coord; 2] = [
+        Coord.lon_lat(9.9131118, 54.0702648),
+        Coord.lon_lat(9.9126013, 54.0702578),
+    ]
+    assert encode_polyline5(input)? == poly
+    let dec: Vec<Coord> = decode_polyline5(poly)?
+    assert dec.len() == 2u64
+    assert approx_eq_f64(dec[0u64].lon, 9.91311, 1e-12)
+    assert approx_eq_f64(dec[0u64].lat, 54.07026, 1e-12)
+    assert approx_eq_f64(dec[1u64].lon, 9.91260, 1e-12)
+    assert approx_eq_f64(dec[1u64].lat, 54.07026, 1e-12)
+
+    // Half-away-from-zero exact tie checks at precision 1:
+    // +0.25 -> +0.3, -0.25 -> -0.3, +0.05 -> +0.1, -0.05 -> -0.1
+    let ties: [Coord; 2] = [
+        Coord.lat_lon(0.25, -0.25),
+        Coord.lat_lon(-0.05, 0.05),
+    ]
+    let enc_ties: str = encode_polyline(ties, 1u32)?
+    let dec_ties: Vec<Coord> = decode_polyline(enc_ties, 1u32)?
+    assert approx_eq_f64(dec_ties[0u64].lat, 0.3, 1e-12)
+    assert approx_eq_f64(dec_ties[0u64].lon, -0.3, 1e-12)
+    assert approx_eq_f64(dec_ties[1u64].lat, -0.1, 1e-12)
+    assert approx_eq_f64(dec_ties[1u64].lon, 0.1, 1e-12)
+}
+
+test "polyline: extreme WGS84 world bounds and origin (georust/polyline limits)" {
+    let lim: [Coord; 3] = [
+        Coord.lon_lat(-180.0, -90.0),
+        Coord.lon_lat(180.0, 90.0),
+        Coord.lon_lat(0.0, 0.0),
+    ]
+    let poly6: str = "~fdtjD~niivI_oiivI__tsmT~fdtjD~niivI"
+    assert encode_polyline6(lim)? == poly6
+    let dec: Vec<Coord> = decode_polyline6(poly6)?
+    assert dec.len() == 3u64
+    assert dec[0u64] == lim[0u64]
+    assert dec[1u64] == lim[1u64]
+    assert dec[2u64] == lim[2u64]
+
+    // Empty sequence round-trip
+    let empty: [Coord; 0] = []
+    assert encode_polyline5(empty)? == ""
+    assert decode_polyline5("")?.len() == 0u64
+    assert is_valid_polyline5("")
+}
+
+test "polyline: real-world multi-segment Swedish west-coast polyline6 route snippet" {
+    // Prefix of upstream `resources/route-geometry-sweden-west-coast.polyline6` (valid precision-6 route)
+    let route: str = "uvdtnBk|h`UN_Sn@_^jAyTbAuJ~@yN\\qNiBub@cEy^kBw^bBmMxm@asAxE_NlFi[zCoVlGed@xDsYZwHI}PMkJFsKZaL|@qKpBkCnDkDlMaJvCeEp@aGfB}Y~@sLpAuCvKoArHo@nMo@~AxAxFgNvOcU|RoQdNuK|[qYbHoRhMk[pJeM`FoOTcSgCgPoF{NgB}ND}SMyNcAeKcCkGyHXcMe@oCeBi@uAcCyHwAgHw@qIMgFK{H`Iu@tL_BbQuDvFiBjKwD`MaGhFqCbDeBrGgDfVoPjLyIxViRzVeTxReP|NgK`JwFhLkG~GcDdLeE~GsBlG_BfNqCxG_A`K{@hPeCvUiCbGUfO_AnFc@xs@cDpFc@~E{@fH{AjIoChDeBpIkFhBsAjGcGnJsJ`K_LbEoEvD_DrB}AfD{AzBy@~EqBrHkCfDgApGiAdH[tKEfGRvMAhFC~LLdGHjBHxBHvGL|KS|UEdH?rE@fGP`BVv@NC~@A~@B~@H|@Jx@Pv@Tn@Xh@Zb@\\Xl@Vn@Bn@Mj@a@f@q@`@aAXkAPuA~@JbEh@jIx@bDPtXjB|HZbOAfHi@tTsEhKe@`MQpSZrUzDxr@bPrPnBdTCt\\iBhp@iDrUu@nMo@vJg@f^c@~rBk@hr@Wlq@u@nuDkAfaCu@z_Ai@ha@Sh]EdIE~`@WpRGxRIlKFlWBrm@Jxa@|@`Px@zPxAvLdBta@jC`c@nDhJt@bZjCtYhChm@dFjf@jEzZhCxj@`Fpg@zEdTlC~QjDjIhBzD|@rDfApIvCdDdAvDxArGbCxGbCbNfGva@hRbVlKtH|CrLtExGhBpEfA~LxAnLLzEKjJo@pMcBpFcA~P_EjGsBbNqFvLiG|MoHjI{E|VsOla@iYxF_FtGkHdEsFrHeL|DiHfEeJvHkRjC_IhGgTpGoUbBoGzE_QhEmNzI{TnCqFjHsNzEwHdKkNbHmIbLaOjCwD~CuF`CsErC{GvBwGlBkHhBiJzAyJhAeKbAmKfC_ZxAyXpDmz@`@aHpAmJnB{I~BqH|CuGjBsCvB{BzGw@bIYtCMc@sIW_POyWRgNzAsTrAePnBeOnB{L~B}KfCcKtBqDtDaJxCcHbDyD`Bw@`@V^P`@Jv@Bv@Kv@[p@k@n@{@h@gA`@sAZ}APoAHsADsA?uA~AoMtBgK`@wDbCgEzAiCjByBbGmE|EiB|ESdGj@tF`BjHfAzLjGnI`GzEzBdFZ~GmApGqC~FiHfC}EpCyIx@eE~@kHf@_HLqHEuFY{Gy@yHeCgJuBsHeFiHwKgN{BuDqAgDeB}Fs@_Eo@wG[aIEmHL_Jv@yf@Hs^kAox@g@iVIe_@i@so@sLcfC_V}kCqZe}BIi@og@{{D{VqcCsQacCgN}wCG_DwBiv@uAuaAe@iuAFei@Zcm@`A}h@jAuc@xAcb@nBka@dDuj@rDaf@|C__@`Fqf@fH_m@`Iwi@jGm^jBwKxGs]jRo}@jKec@zJa_@~Ncf@nMc`@rKiYlNe^jLsXjLcWlM_WrUca@vOcWjTm\\zQqV~NeQb\\g^db@}_@tb@u\\jc@iYzuAsq@xR{Izk@iZd^sT|e@_]zV_Uj]o]~Zk_@|PgUn^}k@zX}g@hXwk@xP{b@zMy\\bPaf@|Nwg@lK{_@~P}s@`Qss@~Qiu@vOwj@tVux@rVcq@lQac@tImQ|Vwh@lUea@dZee@b\\uc@hNyQnPcRhW_Wp]}Yf[qTf\\uShP}HzRkKnhBux@ry@y^ve@_Trl@mXbl@eWxk@iX~d@sVhSwLrV}QtUgRvZcZ\\[j`@kd@pSyXnVe`@pOyVt\\op@rYgp@fSgh@bW_u@pYoz@pNac@fYyw@dSga@zUie@t\\io@`W_`@``@wh@pJiKtPsPjQ}OrQkNbRcM|QkKjRmKtXyN|LyFhWuO`SaOnPwNxJoJzPkQxIqKbKeM|O{TbJaNpZeg@xXel@~Usk@pVmx@"
+    assert is_valid_polyline6(route)
+    let pts: Vec<Coord> = decode_polyline6(route)?
+    assert pts.len() > 250u64
+    // Sweden west coast sits around lat 55..59°N, lon 11..13°E
+    assert pts[0u64].lat > 55.0 && pts[0u64].lat < 60.0
+    assert pts[0u64].lon > 10.0 && pts[0u64].lon < 15.0
+    // Re-encoding must be byte-for-byte identical!
+    assert encode_polyline6(pts)? == route
+}
+
+test "polyline: precisions 1..=11 supported and out-of-range precisions rejected" {
+    let sample: [Coord; 2] = [
+        Coord.lat_lon(-23.5505199, -46.6333094),
+        Coord.lat_lon(35.6761919, 139.6503106),
+    ]
+    for p in 1u32..=11u32 {
+        let enc: str = encode_polyline(sample, p)?
+        assert is_valid_polyline(enc, p)
+        let dec: Vec<Coord> = decode_polyline(enc, p)?
+        assert dec.len() == 2u64
+        // Re-encoding decoded coords is strictly idempotent
+        assert encode_polyline(dec, p)? == enc
+    }
+
+    let r0: Result<str, PolylineError> = try encode_polyline(sample, 0u32)
+    assert r0 == .Err(.InvalidPrecision { precision: 0u32 })
+
+    let r12: Result<str, PolylineError> = try encode_polyline(sample, 12u32)
+    assert r12 == .Err(.InvalidPrecision { precision: 12u32 })
+
+    let d0: Result<Vec<Coord>, PolylineError> = try decode_polyline("??", 0u32)
+    assert d0 == .Err(.InvalidPrecision { precision: 0u32 })
+    assert !is_valid_polyline("??", 0u32)
+    assert !is_valid_polyline("??", 12u32)
+}
+
+test "polyline: strict error handling (bytes outside 63..=126, truncation, missing lon, overflow, NaN/Inf, out-of-bounds)" {
+    // Unicode / non-ASCII bytes > 126 (upstream `broken_string` with trash emoji `🗑` = 0xF0 ...)
+    let broken: str = "_p~iF~ps|U_u\u{1F5D1}lLnnqC_mqNvxq`@"
+    let r_broken: Result<Vec<Coord>, PolylineError> = try decode_polyline5(broken)
+    assert r_broken == .Err(.InvalidByte { byte: 0xf0u8, idx: 12u64 })
+    assert !is_valid_polyline5(broken)
+
+    // Byte < 63 (space = 32, '!' = 33, '>' = 62) and byte == 127 (DEL)
+    let r_low: Result<Vec<Coord>, PolylineError> = try decode_polyline5("? ?")
+    assert r_low == .Err(.InvalidByte { byte: 32u8, idx: 1u64 })
+    let r_62: Result<Vec<Coord>, PolylineError> = try decode_polyline5(">?")
+    assert r_62 == .Err(.InvalidByte { byte: 62u8, idx: 0u64 })
+    let del_bytes: [u8; 2] = [63u8, 127u8]
+    let r_127: Result<Vec<Coord>, PolylineError> = try decode_polyline_bytes(del_bytes, 5u32)
+    assert r_127 == .Err(.InvalidByte { byte: 127u8, idx: 1u64 })
+
+    // Upstream `invalid_string`: varint shift overflow at index 12
+    let inv: str = "invalid_polyline_that_should_be_handled_gracefully"
+    let r_inv: Result<Vec<Coord>, PolylineError> = try decode_polyline5(inv)
+    assert r_inv == .Err(.VarintOverflow { idx: 12u64 })
+
+    // Truncated varint (trailing continuation bit `0x20` set, e.g. "ugh_ugh" or "~")
+    let r_ugh: Result<Vec<Coord>, PolylineError> = try decode_polyline5("ugh_ugh")
+    assert r_ugh == .Err(.TruncatedValue { idx: 0u64 })
+    let r_tilde: Result<Vec<Coord>, PolylineError> = try decode_polyline5("~")
+    assert r_tilde == .Err(.TruncatedValue { idx: 0u64 })
+
+    // Upstream `truncated`: missing longitude at index 8
+    let r_trunc: Result<Vec<Coord>, PolylineError> = try decode_polyline5("_ibE_seK_seK")
+    assert r_trunc == .Err(.MissingLongitude { idx: 8u64 })
+
+    // Upstream `bad_coords`: latitude > 90.0 at index 2
+    let bad_lat: [Coord; 3] = [
+        Coord.lon_lat(-120.2, 38.5),
+        Coord.lon_lat(-120.95, 40.7),
+        Coord.lon_lat(-126.453, 430.252),
+    ]
+    let r_bad_lat: Result<str, PolylineError> = try encode_polyline5(bad_lat)
+    assert r_bad_lat == .Err(.InvalidLatitude { lat: 430.252, idx: 2u64 })
+
+    // Out-of-bounds longitude, NaN, and Infinity
+    let bad_lon: [Coord; 1] = [Coord.lat_lon(10.0, 180.001)]
+    assert (try encode_polyline5(bad_lon)) == .Err(.InvalidLongitude { lon: 180.001, idx: 0u64 })
+
+    let nan_lat: [Coord; 1] = [Coord.lat_lon(std.f64.NAN, 0.0)]
+    assert (try encode_polyline5(nan_lat)).is_err()
+
+    let inf_lon: [Coord; 1] = [Coord.lat_lon(0.0, std.f64.INFINITY)]
+    assert (try encode_polyline5(inf_lon)).is_err()
+
+    let neg_inf_lat: [Coord; 1] = [Coord.lat_lon(std.f64.NEG_INFINITY, 0.0)]
+    assert (try encode_polyline5(neg_inf_lat)).is_err()
+
+    // Decoded coordinate exceeding ±90° latitude with valid terminator
+    let oob_lat_str: str = encode_polyline([Coord.lat_lon(90.0, 0.0)], 6u32)?
+    // Decoding a precision-6 90° string as precision-5 yields 900.0° -> InvalidLatitude
+    let r_dec_oob: Result<Vec<Coord>, PolylineError> = try decode_polyline5(oob_lat_str)
+    assert r_dec_oob is .Err(.InvalidLatitude { .. })
+}

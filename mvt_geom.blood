@@ -1,0 +1,602 @@
+/// Mapbox Vector Tile Specification v2.1 (§4.3) Geometry Command & ZigZag Parameter Codec.
+///
+/// Implements CommandInteger (`(id & 0x7) | (count << 3)`), 32-bit and 64-bit ZigZag
+/// parameter encoding, cursor-accumulated delta encoding/decoding, exact 128-bit Shoelace
+/// signed-area ring winding classification (exterior CW > 0, interior hole CCW < 0 in Y-down
+/// tile coordinates), and strict validation against malformed commands, zero counts,
+/// unclosed rings, and coordinate overflow.
+namespace mvt_polyline
+
+/// MVT v2.1 geometry command ID: MoveTo (takes 2 parameter integers per count).
+pub const CMD_MOVE_TO: u8 = 1u8
+
+/// MVT v2.1 geometry command ID: LineTo (takes 2 parameter integers per count).
+pub const CMD_LINE_TO: u8 = 2u8
+
+/// MVT v2.1 geometry command ID: ClosePath (takes 0 parameter integers; count must be 1).
+pub const CMD_CLOSE_PATH: u8 = 7u8
+
+/// Maximum command count fitting in 29 bits of a CommandInteger (`2^29 - 1`).
+pub const MAX_COMMAND_COUNT: u32 = 0x1FFF_FFFFu32
+
+/// `Tile.GeomType` enum per Mapbox Vector Tile Specification v2.1.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GeomType {
+    Unknown,
+    Point,
+    LineString,
+    Polygon,
+}
+
+/// Decode a raw Protobuf `Tile.GeomType` integer (`0..=3`).
+@inline
+pub fn GeomType.from_raw(raw: u32) -> Option<GeomType> {
+    match raw {
+        0u32 => .Some(.Unknown),
+        1u32 => .Some(.Point),
+        2u32 => .Some(.LineString),
+        3u32 => .Some(.Polygon),
+        _ => .None,
+    }
+}
+
+/// Encode a `GeomType` into its raw Protobuf `Tile.GeomType` integer (`0..=3`).
+@inline
+pub fn GeomType.to_raw(g: GeomType) -> u32 {
+    match g {
+        .Unknown => 0u32,
+        .Point => 1u32,
+        .LineString => 2u32,
+        .Polygon => 3u32,
+    }
+}
+
+/// An integer 2D coordinate in MVT local tile space (Y-down: `(0, 0)` is top-left, `(extent, extent)` is bottom-right).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PointI {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Construct a `PointI`.
+@inline
+pub fn PointI.new(x: i32, y: i32) -> PointI {
+    PointI { x, y }
+}
+
+/// A decoded MVT polygon consisting of one clockwise (positive signed area in Y-down) exterior ring
+/// and zero or more counter-clockwise (negative signed area in Y-down) interior hole rings.
+/// Rings store vertices without repeating the closing vertex (implicit via `ClosePath`).
+@derive(Eq, Show)
+pub struct PolygonI {
+    pub exterior: Vec<PointI>,
+    pub interiors: Vec<Vec<PointI>>,
+}
+
+/// Construct a `PolygonI` with an exterior ring and no interior holes.
+@inline
+pub fn PolygonI.from_exterior(move exterior: Vec<PointI>) -> PolygonI {
+    PolygonI { exterior, interiors: Vec.new<Vec<PointI>>() }
+}
+
+/// Decoded MVT v2.1 feature geometry in local integer tile coordinates.
+@derive(Eq, Show)
+pub enum MvtGeometry {
+    Unknown,
+    Points(Vec<PointI>),
+    LineStrings(Vec<Vec<PointI>>),
+    Polygons(Vec<PolygonI>),
+}
+
+/// Return the `GeomType` tag matching `geom`.
+@inline
+pub fn MvtGeometry.geom_type(geom: MvtGeometry) -> GeomType {
+    match geom {
+        .Unknown => .Unknown,
+        .Points(_) => .Point,
+        .LineStrings(_) => .LineString,
+        .Polygons(_) => .Polygon,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ZigZag & CommandInteger Primitives (MVT v2.1 §4.3.1 - §4.3.2)
+// ---------------------------------------------------------------------------
+
+/// Encode a 32-bit signed integer with Protobuf / MVT ZigZag encoding: `(n << 1) ^ (n >> 31)`.
+@inline
+@overflow(wrap)
+pub fn zigzag_encode_i32(n: i32) -> u32 {
+    ((n << 1i32) ^ (n >> 31i32)).to_u32()
+}
+
+/// Decode a 32-bit ZigZag-encoded `u32` back into `i32`: `(u >> 1) ^ -(u & 1)`.
+@inline
+@overflow(wrap)
+pub fn zigzag_decode_i32(u: u32) -> i32 {
+    ((u >> 1u32).to_i32()) ^ (-((u & 1u32).to_i32()))
+}
+
+/// Encode a 64-bit signed integer with Protobuf ZigZag encoding: `(n << 1) ^ (n >> 63)`.
+@inline
+@overflow(wrap)
+pub fn zigzag_encode_i64(n: i64) -> u64 {
+    ((n << 1i64) ^ (n >> 63i64)).to_u64()
+}
+
+/// Decode a 64-bit ZigZag-encoded `u64` back into `i64`: `(u >> 1) ^ -(u & 1)`.
+@inline
+@overflow(wrap)
+pub fn zigzag_decode_i64(u: u64) -> i64 {
+    ((u >> 1u64).to_i64()) ^ (-((u & 1u64).to_i64()))
+}
+
+/// Encode an MVT CommandInteger `(id & 0x7) | (count << 3)`.
+/// Rejects invalid command IDs, `count == 0`, `ClosePath` with `count != 1`, and counts `> 2^29 - 1`.
+@inline
+pub fn command_encode(id: u8, count: u32) -> u32 fails { MvtError } {
+    if id != CMD_MOVE_TO && id != CMD_LINE_TO && id != CMD_CLOSE_PATH {
+        fail MvtError.InvalidCommand { id, count, at: 0u64 }
+    }
+    if count == 0u32 {
+        fail MvtError.EmptyCommandCount { id, at: 0u64 }
+    }
+    if id == CMD_CLOSE_PATH && count != 1u32 {
+        fail MvtError.InvalidCommand { id, count, at: 0u64 }
+    }
+    if count > MAX_COMMAND_COUNT {
+        fail MvtError.InvalidCommand { id, count, at: 0u64 }
+    }
+    (id.to_u32() & 0x7u32) | (count << 3u32)
+}
+
+/// Extract the 3-bit command ID from an MVT CommandInteger (`cmd & 0x7`).
+@inline
+pub fn command_id(cmd: u32) -> u8 {
+    (cmd & 0x7u32).to_u8()
+}
+
+/// Extract the 29-bit command count from an MVT CommandInteger (`cmd >> 3`).
+@inline
+pub fn command_count(cmd: u32) -> u32 {
+    cmd >> 3u32
+}
+
+// ---------------------------------------------------------------------------
+// Exact 128-bit Shoelace Signed Area & Winding Classification (§4.3.4.4)
+// ---------------------------------------------------------------------------
+
+/// Add signed 64-bit `v` into 128-bit signed accumulator `(hi, lo)`.
+@inline
+@overflow(wrap)
+priv fn acc128_add_i64(mut hi: i64, mut lo: u64, v: i64) {
+    let u: u64 = v.to_u64()
+    let new_lo: u64 = lo + u
+    let carry: i64 = if new_lo < lo { 1i64 } else { 0i64 }
+    let ext: i64 = if v < 0i64 { -1i64 } else { 0i64 }
+    hi = hi + ext + carry
+    lo = new_lo
+}
+
+/// Subtract signed 64-bit `v` from 128-bit signed accumulator `(hi, lo)`.
+@inline
+@overflow(wrap)
+priv fn acc128_sub_i64(mut hi: i64, mut lo: u64, v: i64) {
+    let u: u64 = v.to_u64()
+    let borrow: i64 = if lo < u { 1i64 } else { 0i64 }
+    let ext: i64 = if v < 0i64 { -1i64 } else { 0i64 }
+    hi = hi - ext - borrow
+    lo = lo - u
+}
+
+/// Compute exact winding sign of a ring in MVT Y-down integer coordinates using 128-bit Shoelace
+/// accumulation (immune to overflow across the entire `i32::MIN..=i32::MAX` range):
+/// - `+1`: positive signed area (clockwise in Y-down -> **exterior ring** per MVT v2.1 §4.3.4.4)
+/// - `-1`: negative signed area (counter-clockwise in Y-down -> **interior hole ring**)
+/// - `0`: degenerate ring (`< 3` vertices or zero area)
+pub fn ring_winding_sign(ring: [PointI]) -> i8 {
+    let n: u64 = ring.len()
+    if n < 3u64 {
+        return 0i8
+    }
+    let hi: i64 = 0i64
+    let lo: u64 = 0u64
+    for i in 0u64..n {
+        let a: PointI = ring[i]
+        let b: PointI = ring[if i + 1u64 == n { 0u64 } else { i + 1u64 }]
+        // `i32 * i32` is bounded by `2^62 < i64::MAX`, so each product fits exactly in `i64`.
+        let p1: i64 = a.x.to_i64() * b.y.to_i64()
+        let p2: i64 = b.x.to_i64() * a.y.to_i64()
+        acc128_add_i64(mut hi, mut lo, p1)
+        acc128_sub_i64(mut hi, mut lo, p2)
+    }
+    if hi > 0i64 {
+        1i8
+    } else if hi < 0i64 {
+        -1i8
+    } else if lo > 0u64 {
+        1i8
+    } else {
+        0i8
+    }
+}
+
+/// Compute twice the signed Shoelace area of `ring` in Y-down coordinates as `f64`
+/// (`> 0` for exterior CW, `< 0` for interior CCW).
+pub fn ring_signed_area2_f64(ring: [PointI]) -> f64 {
+    let n: u64 = ring.len()
+    if n < 3u64 {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    for i in 0u64..n {
+        let a: PointI = ring[i]
+        let b: PointI = ring[if i + 1u64 == n { 0u64 } else { i + 1u64 }]
+        sum += a.x.to_f64() * b.y.to_f64() - b.x.to_f64() * a.y.to_f64()
+    }
+    sum
+}
+
+// ---------------------------------------------------------------------------
+// MVT v2.1 Geometry Encoder
+// ---------------------------------------------------------------------------
+
+/// Emit delta `(pt.x - cx, pt.y - cy)` into `out` and advance cursor `(cx, cy)`.
+@inline
+priv fn emit_delta_point(mut out: Vec<u32>, mut cx: i32, mut cy: i32, pt: PointI, at: u64) fails { MvtError } {
+    let dx: i32 = pt.x.checked_sub(cx) catch {
+        std.Overflow {} => fail MvtError.CoordinateOverflow { at },
+    }
+    let dy: i32 = pt.y.checked_sub(cy) catch {
+        std.Overflow {} => fail MvtError.CoordinateOverflow { at },
+    }
+    out.push(zigzag_encode_i32(dx))
+    out.push(zigzag_encode_i32(dy))
+    cx = pt.x
+    cy = pt.y
+}
+
+/// Emit a single polygon ring (`MoveTo(1)`, `LineTo(n-1)`, `ClosePath(1)`).
+/// Strips a redundant closing vertex if `ring[last] == ring[0]` and enforces the required
+/// MVT v2.1 winding sign (`want_sign = +1` for exterior, `-1` for interior) by reversing
+/// traversal order if needed. Fails if the ring is degenerate (`< 3` vertices or zero area).
+priv fn emit_polygon_ring(
+    mut out: Vec<u32>,
+    mut cx: i32,
+    mut cy: i32,
+    ring: [PointI],
+    want_sign: i8,
+    ring_idx: u64,
+) fails { MvtError } {
+    let eff_len: u64 = ring.len()
+    while eff_len >= 4u64 && ring[eff_len - 1u64] == ring[0u64] {
+        eff_len -= 1u64
+    }
+    if eff_len < 3u64 {
+        fail MvtError.InvalidPolygonRing { at: ring_idx }
+    }
+    let slice: [PointI] = ring[0u64..eff_len]
+    let sign: i8 = ring_winding_sign(slice)
+    if sign == 0i8 {
+        fail MvtError.InvalidPolygonRing { at: ring_idx }
+    }
+    let line_cnt: u64 = eff_len - 1u64
+    if line_cnt > MAX_COMMAND_COUNT.to_u64() {
+        fail MvtError.InvalidCommand { id: CMD_LINE_TO, count: MAX_COMMAND_COUNT, at: ring_idx }
+    }
+
+    let reversed: bool = sign != want_sign
+    out.push(command_encode(CMD_MOVE_TO, 1u32)?)
+    if !reversed {
+        emit_delta_point(mut out, mut cx, mut cy, slice[0u64], ring_idx)?
+        out.push(command_encode(CMD_LINE_TO, line_cnt.to_u32())?)
+        for i in 1u64..eff_len {
+            emit_delta_point(mut out, mut cx, mut cy, slice[i], ring_idx)?
+        }
+    } else {
+        // Reverse around index 0: `0, eff_len-1, eff_len-2, ..., 1` keeps the starting vertex stable.
+        emit_delta_point(mut out, mut cx, mut cy, slice[0u64], ring_idx)?
+        out.push(command_encode(CMD_LINE_TO, line_cnt.to_u32())?)
+        let k: u64 = eff_len - 1u64
+        while k >= 1u64 {
+            emit_delta_point(mut out, mut cx, mut cy, slice[k], ring_idx)?
+            k -= 1u64
+        }
+    }
+    // Note: Per MVT v2.1 §4.3.3.3, ClosePath does NOT modify the cursor `(cx, cy)`.
+    out.push(command_encode(CMD_CLOSE_PATH, 1u32)?)
+}
+
+/// Encode an `MvtGeometry` into the MVT v2.1 `Feature.geometry` command/parameter `Vec<u32>`.
+pub fn encode_geometry(geom: MvtGeometry) -> Vec<u32> fails { MvtError } {
+    let out: Vec<u32> = Vec.new<u32>()
+    let cx: i32 = 0i32
+    let cy: i32 = 0i32
+
+    match geom {
+        .Unknown => (),
+        .Points(pts) => {
+            let n: u64 = pts.len()
+            if n == 0u64 {
+                return out
+            }
+            if n > MAX_COMMAND_COUNT.to_u64() {
+                fail MvtError.InvalidCommand { id: CMD_MOVE_TO, count: MAX_COMMAND_COUNT, at: 0u64 }
+            }
+            out.push(command_encode(CMD_MOVE_TO, n.to_u32())?)
+            for i in 0u64..n {
+                emit_delta_point(mut out, mut cx, mut cy, pts[i], i)?
+            }
+        },
+        .LineStrings(lines) => {
+            for li in 0u64..lines.len() {
+                let line: [PointI] = lines[li].view_of()
+                let n: u64 = line.len()
+                if n < 2u64 {
+                    fail MvtError.EmptyCommandCount { id: CMD_LINE_TO, at: li }
+                }
+                let line_cnt: u64 = n - 1u64
+                if line_cnt > MAX_COMMAND_COUNT.to_u64() {
+                    fail MvtError.InvalidCommand { id: CMD_LINE_TO, count: MAX_COMMAND_COUNT, at: li }
+                }
+                out.push(command_encode(CMD_MOVE_TO, 1u32)?)
+                emit_delta_point(mut out, mut cx, mut cy, line[0u64], li)?
+                out.push(command_encode(CMD_LINE_TO, line_cnt.to_u32())?)
+                for pi in 1u64..n {
+                    emit_delta_point(mut out, mut cx, mut cy, line[pi], li)?
+                }
+            }
+        },
+        .Polygons(polys) => {
+            let ring_idx: u64 = 0u64
+            for pi in 0u64..polys.len() {
+                let ext: [PointI] = polys[pi].exterior.view_of()
+                emit_polygon_ring(mut out, mut cx, mut cy, ext, 1i8, ring_idx)?
+                ring_idx += 1u64
+                for hi in 0u64..polys[pi].interiors.len() {
+                    let hole: [PointI] = polys[pi].interiors[hi].view_of()
+                    emit_polygon_ring(mut out, mut cx, mut cy, hole, -1i8, ring_idx)?
+                    ring_idx += 1u64
+                }
+            }
+        },
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// MVT v2.1 Geometry Decoder (Strict Validation per §4.3.4)
+// ---------------------------------------------------------------------------
+
+/// Read one ZigZag parameter pair `(dx, dy)` and advance cursor `(cx, cy)` with overflow check.
+@inline
+priv fn read_delta_point(cmds: [u32], mut pos: u64, mut cx: i32, mut cy: i32) -> PointI fails { MvtError } {
+    if cmds.len() - pos < 2u64 {
+        fail MvtError.TruncatedGeometry { at: pos }
+    }
+    let dx: i32 = zigzag_decode_i32(cmds[pos])
+    let dy: i32 = zigzag_decode_i32(cmds[pos + 1u64])
+    let nx: i32 = cx.checked_add(dx) catch {
+        std.Overflow {} => fail MvtError.CoordinateOverflow { at: pos },
+    }
+    let ny: i32 = cy.checked_add(dy) catch {
+        std.Overflow {} => fail MvtError.CoordinateOverflow { at: pos + 1u64 },
+    }
+    pos += 2u64
+    cx = nx
+    cy = ny
+    PointI { x: nx, y: ny }
+}
+
+/// Decode an MVT v2.1 `Feature.geometry` command stream with configurable anti-DoS `limits`.
+pub fn decode_geometry_with_limits(
+    geom_type: GeomType,
+    cmds: [u32],
+    limits: MvtLimits,
+) -> MvtGeometry fails { MvtError } {
+    let n: u64 = cmds.len()
+    if n > limits.max_geometry_cmds {
+        fail MvtError.LimitExceeded { what: "geometry_cmds", count: n, limit: limits.max_geometry_cmds }
+    }
+
+    match geom_type {
+        .Unknown => {
+            if n == 0u64 {
+                return .Unknown
+            }
+            let cmd: u32 = cmds[0u64]
+            fail MvtError.UnexpectedCommand { id: command_id(cmd), geom_type: .Unknown, at: 0u64 }
+        },
+        .Point => {
+            let pts: Vec<PointI> = Vec.new<PointI>()
+            let pos: u64 = 0u64
+            let cx: i32 = 0i32
+            let cy: i32 = 0i32
+            while pos < n {
+                let cmd_at: u64 = pos
+                let cmd: u32 = cmds[pos]
+                pos += 1u64
+                let id: u8 = command_id(cmd)
+                let cnt: u32 = command_count(cmd)
+                if id != CMD_MOVE_TO && id != CMD_LINE_TO && id != CMD_CLOSE_PATH {
+                    fail MvtError.InvalidCommand { id, count: cnt, at: cmd_at }
+                }
+                if cnt == 0u32 {
+                    fail MvtError.EmptyCommandCount { id, at: cmd_at }
+                }
+                if id != CMD_MOVE_TO {
+                    fail MvtError.UnexpectedCommand { id, geom_type: .Point, at: cmd_at }
+                }
+                let cnt_u64: u64 = cnt.to_u64()
+                if (n - pos) / 2u64 < cnt_u64 {
+                    fail MvtError.TruncatedGeometry { at: pos }
+                }
+                for _ in 0u64..cnt_u64 {
+                    let pt: PointI = read_delta_point(cmds, mut pos, mut cx, mut cy)?
+                    pts.push(pt)
+                }
+            }
+            .Points(move pts)
+        },
+        .LineString => {
+            let lines: Vec<Vec<PointI>> = Vec.new<Vec<PointI>>()
+            let pos: u64 = 0u64
+            let cx: i32 = 0i32
+            let cy: i32 = 0i32
+            while pos < n {
+                // Must start each linestring with MoveTo(1).
+                let mt_at: u64 = pos
+                let mt_cmd: u32 = cmds[pos]
+                pos += 1u64
+                let mt_id: u8 = command_id(mt_cmd)
+                let mt_cnt: u32 = command_count(mt_cmd)
+                if mt_id != CMD_MOVE_TO && mt_id != CMD_LINE_TO && mt_id != CMD_CLOSE_PATH {
+                    fail MvtError.InvalidCommand { id: mt_id, count: mt_cnt, at: mt_at }
+                }
+                if mt_cnt == 0u32 {
+                    fail MvtError.EmptyCommandCount { id: mt_id, at: mt_at }
+                }
+                if mt_id != CMD_MOVE_TO {
+                    fail MvtError.UnexpectedCommand { id: mt_id, geom_type: .LineString, at: mt_at }
+                }
+                if mt_cnt != 1u32 {
+                    fail MvtError.InvalidCommand { id: mt_id, count: mt_cnt, at: mt_at }
+                }
+                let start_pt: PointI = read_delta_point(cmds, mut pos, mut cx, mut cy)?
+
+                // Must be followed by LineTo(count >= 1).
+                if pos >= n {
+                    fail MvtError.TruncatedGeometry { at: pos }
+                }
+                let lt_at: u64 = pos
+                let lt_cmd: u32 = cmds[pos]
+                pos += 1u64
+                let lt_id: u8 = command_id(lt_cmd)
+                let lt_cnt: u32 = command_count(lt_cmd)
+                if lt_id != CMD_MOVE_TO && lt_id != CMD_LINE_TO && lt_id != CMD_CLOSE_PATH {
+                    fail MvtError.InvalidCommand { id: lt_id, count: lt_cnt, at: lt_at }
+                }
+                if lt_cnt == 0u32 {
+                    fail MvtError.EmptyCommandCount { id: lt_id, at: lt_at }
+                }
+                if lt_id != CMD_LINE_TO {
+                    fail MvtError.UnexpectedCommand { id: lt_id, geom_type: .LineString, at: lt_at }
+                }
+                let cnt_u64: u64 = lt_cnt.to_u64()
+                if (n - pos) / 2u64 < cnt_u64 {
+                    fail MvtError.TruncatedGeometry { at: pos }
+                }
+                let line: Vec<PointI> = Vec.with_capacity<PointI>(cnt_u64 + 1u64)
+                line.push(start_pt)
+                for _ in 0u64..cnt_u64 {
+                    let pt: PointI = read_delta_point(cmds, mut pos, mut cx, mut cy)?
+                    line.push(pt)
+                }
+                lines.push(move line)
+            }
+            .LineStrings(move lines)
+        },
+        .Polygon => {
+            let polys: Vec<PolygonI> = Vec.new<PolygonI>()
+            let pos: u64 = 0u64
+            let cx: i32 = 0i32
+            let cy: i32 = 0i32
+            while pos < n {
+                // Must start each ring with MoveTo(1).
+                let mt_at: u64 = pos
+                let mt_cmd: u32 = cmds[pos]
+                pos += 1u64
+                let mt_id: u8 = command_id(mt_cmd)
+                let mt_cnt: u32 = command_count(mt_cmd)
+                if mt_id != CMD_MOVE_TO && mt_id != CMD_LINE_TO && mt_id != CMD_CLOSE_PATH {
+                    fail MvtError.InvalidCommand { id: mt_id, count: mt_cnt, at: mt_at }
+                }
+                if mt_cnt == 0u32 {
+                    fail MvtError.EmptyCommandCount { id: mt_id, at: mt_at }
+                }
+                if mt_id != CMD_MOVE_TO {
+                    fail MvtError.UnexpectedCommand { id: mt_id, geom_type: .Polygon, at: mt_at }
+                }
+                if mt_cnt != 1u32 {
+                    fail MvtError.InvalidCommand { id: mt_id, count: mt_cnt, at: mt_at }
+                }
+                let start_pt: PointI = read_delta_point(cmds, mut pos, mut cx, mut cy)?
+
+                // Must be followed by LineTo(count >= 2).
+                if pos >= n {
+                    fail MvtError.UnclosedPolygonRing { at: mt_at }
+                }
+                let lt_at: u64 = pos
+                let lt_cmd: u32 = cmds[pos]
+                pos += 1u64
+                let lt_id: u8 = command_id(lt_cmd)
+                let lt_cnt: u32 = command_count(lt_cmd)
+                if lt_id != CMD_MOVE_TO && lt_id != CMD_LINE_TO && lt_id != CMD_CLOSE_PATH {
+                    fail MvtError.InvalidCommand { id: lt_id, count: lt_cnt, at: lt_at }
+                }
+                if lt_cnt == 0u32 {
+                    fail MvtError.EmptyCommandCount { id: lt_id, at: lt_at }
+                }
+                if lt_id != CMD_LINE_TO {
+                    fail MvtError.UnexpectedCommand { id: lt_id, geom_type: .Polygon, at: lt_at }
+                }
+                if lt_cnt < 2u32 {
+                    fail MvtError.InvalidPolygonRing { at: lt_at }
+                }
+                let cnt_u64: u64 = lt_cnt.to_u64()
+                if (n - pos) / 2u64 < cnt_u64 {
+                    fail MvtError.TruncatedGeometry { at: pos }
+                }
+                let ring: Vec<PointI> = Vec.with_capacity<PointI>(cnt_u64 + 1u64)
+                ring.push(start_pt)
+                for _ in 0u64..cnt_u64 {
+                    let pt: PointI = read_delta_point(cmds, mut pos, mut cx, mut cy)?
+                    ring.push(pt)
+                }
+
+                // Must terminate ring with ClosePath(1). ClosePath leaves `(cx, cy)` unchanged.
+                if pos >= n {
+                    fail MvtError.UnclosedPolygonRing { at: mt_at }
+                }
+                let cp_at: u64 = pos
+                let cp_cmd: u32 = cmds[pos]
+                pos += 1u64
+                let cp_id: u8 = command_id(cp_cmd)
+                let cp_cnt: u32 = command_count(cp_cmd)
+                if cp_id != CMD_MOVE_TO && cp_id != CMD_LINE_TO && cp_id != CMD_CLOSE_PATH {
+                    fail MvtError.InvalidCommand { id: cp_id, count: cp_cnt, at: cp_at }
+                }
+                if cp_cnt == 0u32 {
+                    fail MvtError.EmptyCommandCount { id: cp_id, at: cp_at }
+                }
+                if cp_id != CMD_CLOSE_PATH {
+                    fail MvtError.UnclosedPolygonRing { at: cp_at }
+                }
+                if cp_cnt != 1u32 {
+                    fail MvtError.InvalidCommand { id: cp_id, count: cp_cnt, at: cp_at }
+                }
+
+                let sign: i8 = ring_winding_sign(ring.view_of())
+                if sign > 0i8 {
+                    polys.push(PolygonI.from_exterior(move ring))
+                } else if sign < 0i8 {
+                    let pcount: u64 = polys.len()
+                    if pcount == 0u64 {
+                        fail MvtError.InvalidPolygonRing { at: mt_at }
+                    }
+                    polys[pcount - 1u64].interiors.push(move ring)
+                } else {
+                    fail MvtError.InvalidPolygonRing { at: mt_at }
+                }
+            }
+            .Polygons(move polys)
+        },
+    }
+}
+
+/// Decode an MVT v2.1 `Feature.geometry` command stream using default anti-DoS limits.
+@inline
+pub fn decode_geometry(geom_type: GeomType, cmds: [u32]) -> MvtGeometry fails { MvtError } {
+    decode_geometry_with_limits(geom_type, cmds, MvtLimits.default())?
+}

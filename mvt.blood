@@ -1,0 +1,940 @@
+/// Mapbox Vector Tile Specification v2.1 Binary Protobuf Wire Codec (`encode_tile`,
+/// `decode_tile`, `decode_tile_with_limits`) and RFC 7946 GeoJSON Bridge (`tile_to_geojson`,
+/// `tile_to_geojson_with`, `layer_to_geojson`, `layer_to_geojson_with`).
+///
+/// Pure zero-dependency Protobuf wire implementation:
+/// - Supports all 7 official `Tile.Value` scalar variants (`String`, `Float`, `Double`, `Int`, `UInt`, `SInt`, `Bool`).
+/// - Handles both packed (wire type 2) and unpacked (wire type 0) `Feature.tags` and `Feature.geometry`.
+/// - Tolerates arbitrary Protobuf field order (e.g. `features` before `keys`/`values`, `geometry` before `type`).
+/// - Skips unknown extension fields cleanly across all wire types (0, 1, 2, 3/4 groups, 5).
+/// - Deduplicates `keys` and `values` per layer via HashDoS-resistant `std.SecureMap` (deterministic SipKey, `caps: []`).
+namespace mvt_polyline
+
+/// Default MVT specification version emitted for layers (v2.1 uses `version = 2`).
+pub const MVT_DEFAULT_VERSION: u32 = 2u32
+
+/// Default MVT tile coordinate extent (`4096`).
+pub const MVT_DEFAULT_EXTENT: u32 = 4096u32
+
+// Protobuf wire types
+priv const WIRE_VARINT: u8 = 0u8
+priv const WIRE_FIXED64: u8 = 1u8
+priv const WIRE_LEN: u8 = 2u8
+priv const WIRE_SGROUP: u8 = 3u8
+priv const WIRE_EGROUP: u8 = 4u8
+priv const WIRE_FIXED32: u8 = 5u8
+
+// ---------------------------------------------------------------------------
+// Core MVT Data Model
+// ---------------------------------------------------------------------------
+
+/// All 7 official `Tile.Value` scalar attribute types defined in Mapbox Vector Tile v2.1.
+@derive(Eq, Show)
+pub enum MvtValue {
+    /// Field 1: UTF-8 `string_value` (wire type 2).
+    String(str),
+    /// Field 2: IEEE-754 32-bit `float_value` (wire type 5, little-endian).
+    Float(f32),
+    /// Field 3: IEEE-754 64-bit `double_value` (wire type 1, little-endian).
+    Double(f64),
+    /// Field 4: signed 64-bit `int_value` (wire type 0, varint).
+    Int(i64),
+    /// Field 5: unsigned 64-bit `uint_value` (wire type 0, varint).
+    UInt(u64),
+    /// Field 6: ZigZag signed 64-bit `sint_value` (wire type 0, ZigZag varint).
+    SInt(i64),
+    /// Field 7: boolean `bool_value` (wire type 0, varint).
+    Bool(bool),
+}
+
+/// A decoded or constructible MVT feature with optional `id`, key-value `tags`, `geom_type`, and `geometry`.
+@derive(Eq, Show)
+pub struct Feature {
+    /// Optional feature identifier (`Tile.Feature.id`, field 1).
+    pub id: Option<u64> = .None,
+    /// Resolved `(key, value)` attribute pairs for this feature.
+    pub tags: Vec<(str, MvtValue)>,
+    /// Declared geometry type (`Tile.Feature.type`, field 3).
+    pub geom_type: GeomType,
+    /// Decoded integer tile-space geometry (`Tile.Feature.geometry`, field 4).
+    pub geometry: MvtGeometry,
+}
+
+/// Construct a `Feature` from `geometry` with automatic `geom_type`, `.None` id, and empty tags.
+@inline
+pub fn Feature.new(move geometry: MvtGeometry) -> Feature {
+    let gt: GeomType = geometry.geom_type()
+    Feature {
+        id: .None,
+        tags: Vec.new<(str, MvtValue)>(),
+        geom_type: gt,
+        geometry,
+    }
+}
+
+/// A named MVT v2.1 layer containing features, key/value lookup tables, version, and extent.
+@derive(Eq, Show)
+pub struct Layer {
+    /// Specification version (`1` or `2`; default `2`).
+    pub version: u32 = MVT_DEFAULT_VERSION,
+    /// Layer name (required in MVT v2.1, UTF-8).
+    pub name: str,
+    /// Features in this layer.
+    pub features: Vec<Feature>,
+    /// Deduplicated key dictionary (populated on decode; rebuilt/deduplicated automatically on encode).
+    pub keys: Vec<str>,
+    /// Deduplicated value dictionary (populated on decode; rebuilt/deduplicated automatically on encode).
+    pub values: Vec<MvtValue>,
+    /// Coordinate grid extent per tile side (default `4096`, must be `> 0`).
+    pub extent: u32 = MVT_DEFAULT_EXTENT,
+}
+
+/// Construct a new empty v2.1 `Layer` with `version = 2` and `extent = 4096`.
+@inline
+pub fn Layer.new(move name: str) -> Layer {
+    Layer {
+        version: MVT_DEFAULT_VERSION,
+        name,
+        features: Vec.new<Feature>(),
+        keys: Vec.new<str>(),
+        values: Vec.new<MvtValue>(),
+        extent: MVT_DEFAULT_EXTENT,
+    }
+}
+
+/// A Mapbox Vector Tile containing zero or more named layers.
+@derive(Eq, Show)
+pub struct Tile {
+    pub layers: Vec<Layer>,
+}
+
+/// Construct an empty `Tile`.
+@inline
+pub fn Tile.new() -> Tile {
+    Tile { layers: Vec.new<Layer>() }
+}
+
+// ---------------------------------------------------------------------------
+// HashDoS-Safe Deduplication Key for `MvtValue` (`std.SecureMap`)
+// ---------------------------------------------------------------------------
+
+/// Bit-exact deduplication key for `MvtValue` so `Float`/`Double` deduplicate reliably even for `-0.0`/`NaN`
+/// and distinct integer wire types (`Int` vs `UInt` vs `SInt`) never collide.
+@derive(Eq)
+priv enum ValueDedupKey {
+    String(str),
+    FloatBits(u32),
+    DoubleBits(u64),
+    Int(i64),
+    UInt(u64),
+    SInt(i64),
+    Bool(bool),
+}
+
+priv fn value_to_dedup_key(v: MvtValue) -> ValueDedupKey {
+    match v {
+        .String(s) => .String(s.clone()),
+        .Float(f) => .FloatBits(f.to_bits()),
+        .Double(d) => .DoubleBits(d.to_bits()),
+        .Int(n) => .Int(n),
+        .UInt(u) => .UInt(u),
+        .SInt(n) => .SInt(n),
+        .Bool(b) => .Bool(b),
+    }
+}
+
+impl std.SipHash for ValueDedupKey {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        match x {
+            .String(s) => {
+                // Mix tag byte `1` with string SipHash.
+                let h: u64 = key.hash13(s)
+                key.hash13_le(h ^ 0x0100_0000_0000_0001u64, 8u64)
+            },
+            .FloatBits(b) => key.hash13_le((b.to_u64() << 8u64) | 2u64, 5u64),
+            .DoubleBits(b) => key.hash13_le(key.hash13_le(b, 8u64) ^ 3u64, 8u64),
+            .Int(n) => key.hash13_le(key.hash13_le(n.to_u64(), 8u64) ^ 4u64, 8u64),
+            .UInt(u) => key.hash13_le(key.hash13_le(u, 8u64) ^ 5u64, 8u64),
+            .SInt(n) => key.hash13_le(key.hash13_le(n.to_u64(), 8u64) ^ 6u64, 8u64),
+            .Bool(b) => key.hash13_le((if b { 1u64 } else { 0u64 } << 8u64) | 7u64, 2u64),
+        }
+    }
+}
+
+/// Deterministic 128-bit SipHash key for pure (`caps: []`) `std.SecureMap` layer table deduplication.
+@inline
+priv fn mvt_dedup_sip_key() -> std.crypto.SipKey {
+    let raw: [u8; 16] = [
+        0x4du8, 0x56u8, 0x54u8, 0x32u8, 0x2eu8, 0x31u8, 0x50u8, 0x6fu8,
+        0x6cu8, 0x79u8, 0x42u8, 0x6cu8, 0x6fu8, 0x6fu8, 0x64u8, 0x21u8,
+    ]
+    std.crypto.SipKey.from_bytes(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Low-Level Protobuf Wire Primitives
+// ---------------------------------------------------------------------------
+
+/// Write a Protobuf base-128 unsigned varint into `out`.
+@inline
+priv fn write_varint(mut out: std.bytes.Bytes, v_in: u64) {
+    let v: u64 = v_in
+    while v >= 0x80u64 {
+        out.push_byte(((v & 0x7fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    out.push_byte(v.to_u8())
+}
+
+/// Write a Protobuf field tag `(field_num << 3) | wire_type`.
+@inline
+priv fn write_tag(mut out: std.bytes.Bytes, field_num: u32, wire_type: u8) {
+    let key: u64 = (field_num.to_u64() << 3u64) | wire_type.to_u64()
+    write_varint(mut out, key)
+}
+
+/// Write a length-delimited byte slice field.
+@inline
+priv fn write_len_bytes(mut out: std.bytes.Bytes, field_num: u32, data: [u8]) {
+    write_tag(mut out, field_num, WIRE_LEN)
+    write_varint(mut out, data.len())
+    if data.len() > 0u64 {
+        out.push_bytes(data)
+    }
+}
+
+/// Read a Protobuf base-128 unsigned varint (up to 10 bytes) within `bytes[pos..end]`.
+@inline
+priv fn read_varint(bytes: [u8], mut pos: u64, end: u64) -> u64 fails { MvtError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    for i in 0u64..10u64 {
+        if pos >= end {
+            fail MvtError.UnexpectedEof { at: pos }
+        }
+        let b: u8 = bytes[pos]
+        pos += 1u64
+        if i == 9u64 && b >= 0x80u8 {
+            fail MvtError.MalformedVarint { at: pos - 1u64 }
+        }
+        let low7: u64 = (b & 0x7fu8).to_u64()
+        if shift < 64u64 {
+            result = result | (low7 << shift)
+        }
+        if b < 0x80u8 {
+            return result
+        }
+        shift += 7u64
+    }
+    fail MvtError.MalformedVarint { at: pos }
+}
+
+/// Read a Protobuf field tag `(field_num, wire_type)` within `bytes[pos..end]`.
+@inline
+priv fn read_tag(bytes: [u8], mut pos: u64, end: u64) -> (u32, u8) fails { MvtError } {
+    let tag_at: u64 = pos
+    let raw: u64 = read_varint(bytes, mut pos, end)?
+    let wire_type: u8 = (raw & 0x7u64).to_u8()
+    let field_u64: u64 = raw >> 3u64
+    if field_u64 == 0u64 || field_u64 > 0x1FFF_FFFFu64 {
+        fail MvtError.InvalidFieldNumber { field: field_u64.to_u32(), at: tag_at }
+    }
+    if wire_type > 5u8 {
+        fail MvtError.InvalidWireType { wire_type, at: tag_at }
+    }
+    (field_u64.to_u32(), wire_type)
+}
+
+/// Read a length-delimited sub-range `(sub_start, sub_end)` within `bytes[pos..end]`.
+@inline
+priv fn read_len_range(bytes: [u8], mut pos: u64, end: u64) -> (u64, u64) fails { MvtError } {
+    let len_at: u64 = pos
+    let len: u64 = read_varint(bytes, mut pos, end)?
+    if len > end - pos {
+        fail MvtError.LengthOverflow { at: len_at }
+    }
+    let start: u64 = pos
+    pos += len
+    (start, pos)
+}
+
+/// Skip an unknown Protobuf field (supports wire types 0, 1, 2, 3/4 legacy groups, 5).
+priv fn skip_field(
+    bytes: [u8],
+    mut pos: u64,
+    end: u64,
+    wire_type: u8,
+    field_num: u32,
+    depth: u64,
+    limits: MvtLimits,
+) fails { MvtError } {
+    if wire_type == WIRE_VARINT {
+        let _ = read_varint(bytes, mut pos, end)?
+    } else if wire_type == WIRE_FIXED64 {
+        if end - pos < 8u64 {
+            fail MvtError.UnexpectedEof { at: pos }
+        }
+        pos += 8u64
+    } else if wire_type == WIRE_LEN {
+        let _ = read_len_range(bytes, mut pos, end)?
+    } else if wire_type == WIRE_FIXED32 {
+        if end - pos < 4u64 {
+            fail MvtError.UnexpectedEof { at: pos }
+        }
+        pos += 4u64
+    } else if wire_type == WIRE_SGROUP {
+        if depth >= limits.max_group_depth {
+            fail MvtError.LimitExceeded { what: "group_depth", count: depth + 1u64, limit: limits.max_group_depth }
+        }
+        let closed: bool = false
+        while pos < end {
+            let (inner_field, inner_wire) = read_tag(bytes, mut pos, end)?
+            if inner_wire == WIRE_EGROUP {
+                if inner_field != field_num {
+                    fail MvtError.InvalidWireType { wire_type: inner_wire, at: pos }
+                }
+                closed = true
+                break
+            }
+            skip_field(bytes, mut pos, end, inner_wire, inner_field, depth + 1u64, limits)?
+        }
+        if !closed {
+            fail MvtError.UnexpectedEof { at: pos }
+        }
+    } else {
+        fail MvtError.InvalidWireType { wire_type, at: pos }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf MVT v2.1 Encoder
+// ---------------------------------------------------------------------------
+
+priv fn encode_value_into(v: MvtValue, mut out: std.bytes.Bytes) {
+    match v {
+        .String(s) => {
+            let bs: [u8] = s
+            write_len_bytes(mut out, 1u32, bs)
+        },
+        .Float(f) => {
+            write_tag(mut out, 2u32, WIRE_FIXED32)
+            out.push_u32_le(f.to_bits())
+        },
+        .Double(d) => {
+            write_tag(mut out, 3u32, WIRE_FIXED64)
+            out.push_u64_le(d.to_bits())
+        },
+        .Int(n) => {
+            write_tag(mut out, 4u32, WIRE_VARINT)
+            write_varint(mut out, n.to_u64())
+        },
+        .UInt(u) => {
+            write_tag(mut out, 5u32, WIRE_VARINT)
+            write_varint(mut out, u)
+        },
+        .SInt(n) => {
+            write_tag(mut out, 6u32, WIRE_VARINT)
+            write_varint(mut out, zigzag_encode_i64(n))
+        },
+        .Bool(b) => {
+            write_tag(mut out, 7u32, WIRE_VARINT)
+            write_varint(mut out, if b { 1u64 } else { 0u64 })
+        },
+    }
+}
+
+priv fn write_packed_u32(mut out: std.bytes.Bytes, field_num: u32, vals: [u32], mut scratch: std.bytes.Bytes) {
+    if vals.len() == 0u64 {
+        return
+    }
+    scratch.clear()
+    for i in 0u64..vals.len() {
+        write_varint(mut scratch, vals[i].to_u64())
+    }
+    write_len_bytes(mut out, field_num, scratch.view_of())
+}
+
+priv fn encode_layer_into(lyr: Layer, mut out: std.bytes.Bytes) fails { MvtError } {
+    if lyr.extent == 0u32 {
+        fail MvtError.InvalidExtent { extent: 0u32 }
+    }
+    if lyr.version == 0u32 || lyr.version > 2u32 {
+        fail MvtError.UnsupportedLayerVersion { version: lyr.version }
+    }
+
+    let sip_key: std.crypto.SipKey = mvt_dedup_sip_key()
+    let key_map: std.SecureMap<str, u32> = std.SecureMap.with_key<str, u32>(sip_key)
+    let val_map: std.SecureMap<ValueDedupKey, u32> = std.SecureMap.with_key<ValueDedupKey, u32>(sip_key)
+    let dedup_keys: Vec<str> = Vec.new<str>()
+    let dedup_vals: Vec<MvtValue> = Vec.new<MvtValue>()
+
+    let feat_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let packed_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let val_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // Field 15: version
+    write_tag(mut out, 15u32, WIRE_VARINT)
+    write_varint(mut out, lyr.version.to_u64())
+
+    // Field 1: name
+    let name_bs: [u8] = lyr.name
+    write_len_bytes(mut out, 1u32, name_bs)
+
+    // Field 2: features (deduplicating keys & values on the fly via SecureMap)
+    let fi: u64 = 0u64
+    for feat in lyr.features {
+        let actual_gt: GeomType = feat.geometry.geom_type()
+        if feat.geom_type != actual_gt {
+            fail MvtError.InvalidGeomType { raw: feat.geom_type.to_raw(), at: fi }
+        }
+        fi += 1u64
+
+        let tag_indices: Vec<u32> = Vec.with_capacity<u32>(feat.tags.len() * 2u64)
+        for pair in feat.tags {
+            let pair_k: view str = pair.0
+            let k_idx: u32 = match key_map.get_view_str(pair_k) {
+                .Some(existing) => existing,
+                .None => {
+                    let next_idx: u32 = dedup_keys.len().to_u32()
+                    let owned_k: str = pair_k.to_owned()
+                    dedup_keys.push(owned_k.clone())
+                    key_map.insert(move owned_k, next_idx)
+                    next_idx
+                },
+            }
+            let dk: ValueDedupKey = value_to_dedup_key(pair.1)
+            let v_idx: u32 = match val_map.get_view(dk) {
+                .Some(existing) => existing,
+                .None => {
+                    let next_idx: u32 = dedup_vals.len().to_u32()
+                    dedup_vals.push(pair.1.clone())
+                    val_map.insert(move dk, next_idx)
+                    next_idx
+                },
+            }
+            tag_indices.push(k_idx)
+            tag_indices.push(v_idx)
+        }
+
+        let geom_cmds: Vec<u32> = encode_geometry(feat.geometry)?
+
+        feat_buf.clear()
+        if feat.id is .Some(fid) {
+            write_tag(mut feat_buf, 1u32, WIRE_VARINT)
+            write_varint(mut feat_buf, fid)
+        }
+        write_packed_u32(mut feat_buf, 2u32, tag_indices.view_of(), mut packed_buf)
+        if actual_gt != .Unknown {
+            write_tag(mut feat_buf, 3u32, WIRE_VARINT)
+            write_varint(mut feat_buf, actual_gt.to_raw().to_u64())
+        }
+        write_packed_u32(mut feat_buf, 4u32, geom_cmds.view_of(), mut packed_buf)
+
+        write_len_bytes(mut out, 2u32, feat_buf.view_of())
+    }
+
+    // Field 3: deduplicated keys
+    for ki in 0u64..dedup_keys.len() {
+        let kb: [u8] = dedup_keys[ki]
+        write_len_bytes(mut out, 3u32, kb)
+    }
+
+    // Field 4: deduplicated values
+    for vi in 0u64..dedup_vals.len() {
+        val_buf.clear()
+        encode_value_into(dedup_vals[vi], mut val_buf)
+        write_len_bytes(mut out, 4u32, val_buf.view_of())
+    }
+
+    // Field 5: extent
+    write_tag(mut out, 5u32, WIRE_VARINT)
+    write_varint(mut out, lyr.extent.to_u64())
+}
+
+/// Encode a `Tile` into binary Mapbox Vector Tile v2.1 Protobuf wire bytes.
+/// Automatically deduplicates `keys` and `values` per layer using `std.SecureMap`.
+pub fn encode_tile(tile: Tile) -> Vec<u8> fails { MvtError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let layer_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    for i in 0u64..tile.layers.len() {
+        layer_buf.clear()
+        encode_layer_into(tile.layers[i], mut layer_buf)?
+        write_len_bytes(mut out, 3u32, layer_buf.view_of())
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf MVT v2.1 Decoder
+// ---------------------------------------------------------------------------
+
+priv struct RawFeature {
+    priv id: Option<u64>,
+    priv raw_tags: Vec<u32>,
+    priv geom_type: GeomType,
+    priv raw_geom: Vec<u32>,
+}
+
+priv fn decode_utf8_slice(bytes: [u8], start: u64, end: u64) -> str fails { MvtError } {
+    std.text.from_utf8_slice(bytes[start..end]) catch {
+        std.Malformed { .. } => fail MvtError.InvalidUtf8 { at: start },
+    }
+}
+
+priv fn decode_value(bytes: [u8], start: u64, end: u64, limits: MvtLimits) -> MvtValue fails { MvtError } {
+    let pos: u64 = start
+    let out: Option<MvtValue> = .None
+
+    while pos < end {
+        let field_at: u64 = pos
+        let (field_num, wire_type) = read_tag(bytes, mut pos, end)?
+        if field_num == 1u32 && wire_type == WIRE_LEN {
+            let (s, e) = read_len_range(bytes, mut pos, end)?
+            let text: str = decode_utf8_slice(bytes, s, e)?
+            out = .Some(.String(move text))
+        } else if field_num == 2u32 && wire_type == WIRE_FIXED32 {
+            if end - pos < 4u64 {
+                fail MvtError.UnexpectedEof { at: pos }
+            }
+            let bits: u32 = std.bytes.load_u32_le(bytes, pos)
+            pos += 4u64
+            out = .Some(.Float(std.f32.from_bits(bits)))
+        } else if field_num == 3u32 && wire_type == WIRE_FIXED64 {
+            if end - pos < 8u64 {
+                fail MvtError.UnexpectedEof { at: pos }
+            }
+            let bits: u64 = std.bytes.load_u64_le(bytes, pos)
+            pos += 8u64
+            out = .Some(.Double(std.f64.from_bits(bits)))
+        } else if field_num == 4u32 && wire_type == WIRE_VARINT {
+            let v: u64 = read_varint(bytes, mut pos, end)?
+            out = .Some(.Int(v.to_i64()))
+        } else if field_num == 5u32 && wire_type == WIRE_VARINT {
+            let v: u64 = read_varint(bytes, mut pos, end)?
+            out = .Some(.UInt(v))
+        } else if field_num == 6u32 && wire_type == WIRE_VARINT {
+            let v: u64 = read_varint(bytes, mut pos, end)?
+            out = .Some(.SInt(zigzag_decode_i64(v)))
+        } else if field_num == 7u32 && wire_type == WIRE_VARINT {
+            let v: u64 = read_varint(bytes, mut pos, end)?
+            out = .Some(.Bool(v != 0u64))
+        } else if field_num >= 1u32 && field_num <= 7u32 {
+            fail MvtError.InvalidWireType { wire_type, at: field_at }
+        } else {
+            skip_field(bytes, mut pos, end, wire_type, field_num, 0u64, limits)?
+        }
+    }
+
+    match out {
+        .Some(v) => v,
+        // Empty Value message defaults to empty string per Protobuf optional semantics.
+        .None => .String(""),
+    }
+}
+
+priv fn read_packed_u32_into(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    mut dst: Vec<u32>,
+    limit: u64,
+    what: str,
+) fails { MvtError } {
+    let pos: u64 = start
+    while pos < end {
+        if dst.len() >= limit {
+            fail MvtError.LimitExceeded { what: what.clone(), count: dst.len() + 1u64, limit }
+        }
+        let v: u64 = read_varint(bytes, mut pos, end)?
+        dst.push(v.to_u32())
+    }
+}
+
+priv fn decode_raw_feature(bytes: [u8], start: u64, end: u64, limits: MvtLimits) -> RawFeature fails { MvtError } {
+    let pos: u64 = start
+    let id: Option<u64> = .None
+    let raw_tags: Vec<u32> = Vec.new<u32>()
+    let geom_type: GeomType = .Unknown
+    let raw_geom: Vec<u32> = Vec.new<u32>()
+
+    while pos < end {
+        let field_at: u64 = pos
+        let (field_num, wire_type) = read_tag(bytes, mut pos, end)?
+        if field_num == 1u32 && wire_type == WIRE_VARINT {
+            id = .Some(read_varint(bytes, mut pos, end)?)
+        } else if field_num == 2u32 && wire_type == WIRE_LEN {
+            let (s, e) = read_len_range(bytes, mut pos, end)?
+            read_packed_u32_into(bytes, s, e, mut raw_tags, limits.max_tags_per_feature, "feature_tags")?
+        } else if field_num == 2u32 && wire_type == WIRE_VARINT {
+            if raw_tags.len() >= limits.max_tags_per_feature {
+                fail MvtError.LimitExceeded { what: "feature_tags", count: raw_tags.len() + 1u64, limit: limits.max_tags_per_feature }
+            }
+            raw_tags.push(read_varint(bytes, mut pos, end)?.to_u32())
+        } else if field_num == 3u32 && wire_type == WIRE_VARINT {
+            let raw: u64 = read_varint(bytes, mut pos, end)?
+            if raw > 3u64 {
+                fail MvtError.InvalidGeomType { raw: raw.to_u32(), at: field_at }
+            }
+            let .Some(gt) = GeomType.from_raw(raw.to_u32()) else {
+                fail MvtError.InvalidGeomType { raw: raw.to_u32(), at: field_at }
+            }
+            geom_type = gt
+        } else if field_num == 4u32 && wire_type == WIRE_LEN {
+            let (s, e) = read_len_range(bytes, mut pos, end)?
+            read_packed_u32_into(bytes, s, e, mut raw_geom, limits.max_geometry_cmds, "geometry_cmds")?
+        } else if field_num == 4u32 && wire_type == WIRE_VARINT {
+            if raw_geom.len() >= limits.max_geometry_cmds {
+                fail MvtError.LimitExceeded { what: "geometry_cmds", count: raw_geom.len() + 1u64, limit: limits.max_geometry_cmds }
+            }
+            raw_geom.push(read_varint(bytes, mut pos, end)?.to_u32())
+        } else if field_num >= 1u32 && field_num <= 4u32 {
+            fail MvtError.InvalidWireType { wire_type, at: field_at }
+        } else {
+            skip_field(bytes, mut pos, end, wire_type, field_num, 0u64, limits)?
+        }
+    }
+
+    RawFeature { id, raw_tags, geom_type, raw_geom }
+}
+
+priv fn decode_layer(bytes: [u8], start: u64, end: u64, limits: MvtLimits) -> Layer fails { MvtError } {
+    let pos: u64 = start
+    // Protobuf schema default for Layer.version is 1 if omitted; MVT v2.1 sets field 15 = 2.
+    let version: u32 = 1u32
+    let has_name: bool = false
+    let name: str = ""
+    let raw_features: Vec<RawFeature> = Vec.new<RawFeature>()
+    let keys: Vec<str> = Vec.new<str>()
+    let values: Vec<MvtValue> = Vec.new<MvtValue>()
+    let extent: u32 = MVT_DEFAULT_EXTENT
+
+    while pos < end {
+        let field_at: u64 = pos
+        let (field_num, wire_type) = read_tag(bytes, mut pos, end)?
+        if field_num == 15u32 && wire_type == WIRE_VARINT {
+            let v: u64 = read_varint(bytes, mut pos, end)?
+            if v == 0u64 || v > 2u64 {
+                fail MvtError.UnsupportedLayerVersion { version: v.to_u32() }
+            }
+            version = v.to_u32()
+        } else if field_num == 1u32 && wire_type == WIRE_LEN {
+            let (s, e) = read_len_range(bytes, mut pos, end)?
+            name = decode_utf8_slice(bytes, s, e)?
+            has_name = true
+        } else if field_num == 2u32 && wire_type == WIRE_LEN {
+            if raw_features.len() >= limits.max_features_per_layer {
+                fail MvtError.LimitExceeded { what: "features", count: raw_features.len() + 1u64, limit: limits.max_features_per_layer }
+            }
+            let (s, e) = read_len_range(bytes, mut pos, end)?
+            raw_features.push(decode_raw_feature(bytes, s, e, limits)?)
+        } else if field_num == 3u32 && wire_type == WIRE_LEN {
+            if keys.len() >= limits.max_keys_per_layer {
+                fail MvtError.LimitExceeded { what: "keys", count: keys.len() + 1u64, limit: limits.max_keys_per_layer }
+            }
+            let (s, e) = read_len_range(bytes, mut pos, end)?
+            keys.push(decode_utf8_slice(bytes, s, e)?)
+        } else if field_num == 4u32 && wire_type == WIRE_LEN {
+            if values.len() >= limits.max_values_per_layer {
+                fail MvtError.LimitExceeded { what: "values", count: values.len() + 1u64, limit: limits.max_values_per_layer }
+            }
+            let (s, e) = read_len_range(bytes, mut pos, end)?
+            values.push(decode_value(bytes, s, e, limits)?)
+        } else if field_num == 5u32 && wire_type == WIRE_VARINT {
+            let ex: u64 = read_varint(bytes, mut pos, end)?
+            if ex == 0u64 || ex > std.u32.MAX.to_u64() {
+                fail MvtError.InvalidExtent { extent: ex.to_u32() }
+            }
+            extent = ex.to_u32()
+        } else if field_num == 15u32 || (field_num >= 1u32 && field_num <= 5u32) {
+            fail MvtError.InvalidWireType { wire_type, at: field_at }
+        } else {
+            skip_field(bytes, mut pos, end, wire_type, field_num, 0u64, limits)?
+        }
+    }
+
+    if !has_name {
+        fail MvtError.MissingLayerName
+    }
+
+    // Resolve all feature tags & decode geometry after reading the full layer (field-order agnostic).
+    let features: Vec<Feature> = Vec.with_capacity<Feature>(raw_features.len())
+    let klen: u64 = keys.len()
+    let vlen: u64 = values.len()
+    for rf in move raw_features {
+        let tlen: u64 = rf.raw_tags.len()
+        if (tlen & 1u64) != 0u64 {
+            fail MvtError.OddTagsLength { len: tlen }
+        }
+        let tags: Vec<(str, MvtValue)> = Vec.with_capacity<(str, MvtValue)>(tlen / 2u64)
+        let ti: u64 = 0u64
+        while ti < tlen {
+            let k_idx: u32 = rf.raw_tags[ti]
+            let v_idx: u32 = rf.raw_tags[ti + 1u64]
+            if k_idx.to_u64() >= klen {
+                fail MvtError.KeyIndexOutOfBounds { idx: k_idx, len: klen }
+            }
+            if v_idx.to_u64() >= vlen {
+                fail MvtError.ValueIndexOutOfBounds { idx: v_idx, len: vlen }
+            }
+            tags.push((keys[k_idx.to_u64()].clone(), values[v_idx.to_u64()].clone()))
+            ti += 2u64
+        }
+        let geometry: MvtGeometry = decode_geometry_with_limits(rf.geom_type, rf.raw_geom.view_of(), limits)?
+        features.push(Feature {
+            id: rf.id,
+            tags,
+            geom_type: rf.geom_type,
+            geometry,
+        })
+    }
+
+    Layer {
+        version,
+        name,
+        features,
+        keys,
+        values,
+        extent,
+    }
+}
+
+/// Decode a binary Mapbox Vector Tile v2.1 Protobuf payload with configurable anti-DoS `limits`.
+pub fn decode_tile_with_limits(bytes: [u8], limits: MvtLimits) -> Tile fails { MvtError } {
+    let layers: Vec<Layer> = Vec.new<Layer>()
+    let pos: u64 = 0u64
+    let end: u64 = bytes.len()
+
+    while pos < end {
+        let field_at: u64 = pos
+        let (field_num, wire_type) = read_tag(bytes, mut pos, end)?
+        if field_num == 3u32 && wire_type == WIRE_LEN {
+            if layers.len() >= limits.max_layers {
+                fail MvtError.LimitExceeded { what: "layers", count: layers.len() + 1u64, limit: limits.max_layers }
+            }
+            let (s, e) = read_len_range(bytes, mut pos, end)?
+            layers.push(decode_layer(bytes, s, e, limits)?)
+        } else if field_num == 3u32 {
+            fail MvtError.InvalidWireType { wire_type, at: field_at }
+        } else {
+            skip_field(bytes, mut pos, end, wire_type, field_num, 0u64, limits)?
+        }
+    }
+
+    Tile { layers }
+}
+
+/// Decode a binary Mapbox Vector Tile v2.1 Protobuf payload using default anti-DoS limits.
+@inline
+pub fn decode_tile(bytes: [u8]) -> Tile fails { MvtError } {
+    decode_tile_with_limits(bytes, MvtLimits.default())?
+}
+
+// ---------------------------------------------------------------------------
+// GeoJSON Bridge (MVT -> RFC 7946 FeatureCollection in WGS84 via std.json.Writer)
+// ---------------------------------------------------------------------------
+
+priv fn validate_geojson_tile(coord: TileCoord) fails { MvtError } {
+    if !coord.is_valid() {
+        fail MvtError.InvalidTileCoord { z: coord.z, x: coord.x, y: coord.y }
+    }
+}
+
+priv fn write_geojson_point(mut w: std.json.Writer, pt: PointI, coord: TileCoord, extent: u32) fails { MvtError } {
+    let (lon, lat) = tile_pixel_to_lonlat(pt.x.to_i64(), pt.y.to_i64(), coord, extent) catch {
+        TileError.InvalidExtent { extent: ex } => fail MvtError.InvalidExtent { extent: ex },
+        _ => fail MvtError.InvalidTileCoord { z: coord.z, x: coord.x, y: coord.y },
+    }
+    w.begin_array()
+    w.f64(lon)
+    w.f64(lat)
+    w.end_array()
+}
+
+priv fn write_geojson_linestring(mut w: std.json.Writer, pts: [PointI], coord: TileCoord, extent: u32) fails { MvtError } {
+    w.begin_array()
+    for i in 0u64..pts.len() {
+        write_geojson_point(mut w, pts[i], coord, extent)?
+    }
+    w.end_array()
+}
+
+priv fn write_geojson_closed_ring(mut w: std.json.Writer, ring: [PointI], coord: TileCoord, extent: u32) fails { MvtError } {
+    w.begin_array()
+    let n: u64 = ring.len()
+    for i in 0u64..n {
+        write_geojson_point(mut w, ring[i], coord, extent)?
+    }
+    // RFC 7946 requires closed linear rings (last position equals first position).
+    if n > 0u64 && ring[n - 1u64] != ring[0u64] {
+        write_geojson_point(mut w, ring[0u64], coord, extent)?
+    }
+    w.end_array()
+}
+
+priv fn write_geojson_polygon(mut w: std.json.Writer, poly: PolygonI, coord: TileCoord, extent: u32) fails { MvtError } {
+    w.begin_array()
+    write_geojson_closed_ring(mut w, poly.exterior.view_of(), coord, extent)?
+    for hi in 0u64..poly.interiors.len() {
+        write_geojson_closed_ring(mut w, poly.interiors[hi].view_of(), coord, extent)?
+    }
+    w.end_array()
+}
+
+priv fn write_geojson_geometry(mut w: std.json.Writer, geom: MvtGeometry, coord: TileCoord, extent: u32) fails { MvtError } {
+    match geom {
+        .Unknown => w.null(),
+        .Points(pts) => {
+            w.begin_object()
+            if pts.len() == 1u64 {
+                w.key("type")
+                w.str("Point")
+                w.key("coordinates")
+                write_geojson_point(mut w, pts[0u64], coord, extent)?
+            } else {
+                w.key("type")
+                w.str("MultiPoint")
+                w.key("coordinates")
+                write_geojson_linestring(mut w, pts.view_of(), coord, extent)?
+            }
+            w.end_object()
+        },
+        .LineStrings(lines) => {
+            w.begin_object()
+            if lines.len() == 1u64 {
+                w.key("type")
+                w.str("LineString")
+                w.key("coordinates")
+                write_geojson_linestring(mut w, lines[0u64].view_of(), coord, extent)?
+            } else {
+                w.key("type")
+                w.str("MultiLineString")
+                w.key("coordinates")
+                w.begin_array()
+                for i in 0u64..lines.len() {
+                    write_geojson_linestring(mut w, lines[i].view_of(), coord, extent)?
+                }
+                w.end_array()
+            }
+            w.end_object()
+        },
+        .Polygons(polys) => {
+            w.begin_object()
+            if polys.len() == 1u64 {
+                w.key("type")
+                w.str("Polygon")
+                w.key("coordinates")
+                write_geojson_polygon(mut w, polys[0u64], coord, extent)?
+            } else {
+                w.key("type")
+                w.str("MultiPolygon")
+                w.key("coordinates")
+                w.begin_array()
+                for i in 0u64..polys.len() {
+                    write_geojson_polygon(mut w, polys[i], coord, extent)?
+                }
+                w.end_array()
+            }
+            w.end_object()
+        },
+    }
+}
+
+priv fn write_mvt_value_json(mut w: std.json.Writer, v: MvtValue) {
+    match v {
+        .String(s) => w.str(s),
+        .Float(f) => w.f32(f),
+        .Double(d) => w.f64(d),
+        .Int(n) => w.i64(n),
+        .UInt(u) => w.u64(u),
+        .SInt(n) => w.i64(n),
+        .Bool(b) => w.bool(b),
+    }
+}
+
+priv fn write_layer_features_geojson(
+    mut w: std.json.Writer,
+    lyr: Layer,
+    coord: TileCoord,
+    opts: GeoJsonOptions,
+) fails { MvtError } {
+    if lyr.extent == 0u32 {
+        fail MvtError.InvalidExtent { extent: 0u32 }
+    }
+    for feat in lyr.features {
+        w.begin_object()
+        w.key("type")
+        w.str("Feature")
+        if feat.id is .Some(fid) {
+            w.key("id")
+            w.u64(fid)
+        }
+        w.key("properties")
+        w.begin_object()
+        let has_layer_key: bool = false
+        for pair in feat.tags {
+            let k: view str = pair.0
+            if opts.include_layer_property && k == opts.layer_property_name {
+                has_layer_key = true
+            }
+            w.key(k)
+            write_mvt_value_json(mut w, pair.1)
+        }
+        if opts.include_layer_property && !has_layer_key {
+            w.key(opts.layer_property_name)
+            w.str(lyr.name)
+        }
+        w.end_object()
+        w.key("geometry")
+        write_geojson_geometry(mut w, feat.geometry, coord, lyr.extent)?
+        w.end_object()
+    }
+}
+
+/// Project a single MVT `Layer` at tile `coord` into an RFC 7946 GeoJSON `FeatureCollection` string
+/// in WGS84 (`[lon, lat]`) using custom `opts`.
+pub fn layer_to_geojson_with(lyr: Layer, coord: TileCoord, opts: GeoJsonOptions) -> str fails { MvtError } {
+    validate_geojson_tile(coord)?
+    let w: std.json.Writer = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.key("type")
+    w.str("FeatureCollection")
+    w.key("features")
+    w.begin_array()
+    write_layer_features_geojson(mut w, lyr, coord, opts)?
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Project a single MVT `Layer` at tile `coord` into an RFC 7946 GeoJSON `FeatureCollection` string.
+@inline
+pub fn layer_to_geojson(lyr: Layer, coord: TileCoord) -> str fails { MvtError } {
+    layer_to_geojson_with(lyr, coord, GeoJsonOptions.default())?
+}
+
+/// Project an entire MVT `Tile` at tile `coord` into an RFC 7946 GeoJSON `FeatureCollection` string
+/// in WGS84 (`[lon, lat]`) using custom `opts`.
+pub fn tile_to_geojson_with(tile: Tile, coord: TileCoord, opts: GeoJsonOptions) -> str fails { MvtError } {
+    validate_geojson_tile(coord)?
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.key("type")
+    w.str("FeatureCollection")
+    w.key("features")
+    w.begin_array()
+    for i in 0u64..tile.layers.len() {
+        write_layer_features_geojson(mut w, tile.layers[i], coord, opts)?
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Project an entire MVT `Tile` at tile `coord` into an RFC 7946 GeoJSON `FeatureCollection` string
+/// in WGS84 (`[lon, lat]`) via `std.json.Writer`.
+@inline
+pub fn tile_to_geojson(tile: Tile, coord: TileCoord) -> str fails { MvtError } {
+    tile_to_geojson_with(tile, coord, GeoJsonOptions.default())?
+}
