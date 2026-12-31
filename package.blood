@@ -5,7 +5,7 @@
 /// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
 Package {
     name: "mvt_polyline"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }

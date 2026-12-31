@@ -2,6 +2,15 @@
 
 All notable changes to `mvt_polyline` are documented in this file.
 
+## [0.2.0] — 2026-12-31
+
+### Performance
+- **Google Encoded Polyline codec (`polyline.blood`):**
+  - Replaced byte-by-byte `Bytes.push_byte` and copying `Bytes.to_str` in `encode_polyline` with a 512-byte stack staging buffer, unrolled 1..=4-byte delta encoding, zero-copy `std.bytes.Bytes.into_str` transfer (and SSO `std.bytes.to_str_ascii` for short polylines `<= 64` bytes).
+  - Replaced `std.f64.round().to_i64()` with exact single-add + float-to-int half-away-from-zero scaling (`HALF_MINUS_ULP = 0.49999999999999994`) and combined WGS84 range + finite checks.
+  - Switched ZigZag encode/decode to branchless `@inline(always) @overflow(wrap)` bit-ops and removed redundant `checked_sub` / hot-path `checked_add` calls.
+  - Added single-bounds-check unrolled 1..=4-byte delta fast path in `decode_polyline_bytes` and `count_polyline_coords_bytes` with `@cold` slow-path separation and right-sized `Vec.with_capacity(n >> 2 + 1)` preallocation.
+
 ## [0.1.0] — 2026-12-30
 
 ### Added

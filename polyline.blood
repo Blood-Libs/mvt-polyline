@@ -43,44 +43,85 @@ priv fn pow10_i64(precision: u32) -> i64 fails { PolylineError } {
     }
 }
 
-/// Encode a signed 64-bit integer delta using Google Polyline's bit-inversion ZigZag transform.
-@inline
+/// Encode a signed 64-bit integer delta using Google Polyline's branchless ZigZag transform.
+@inline(always)
 @overflow(wrap)
 priv fn polyline_zigzag_encode(delta: i64) -> u64 {
-    let shifted: u64 = delta.to_u64() << 1u64
-    if delta < 0i64 { ~shifted } else { shifted }
+    ((delta << 1i64) ^ (delta >> 63i64)).to_u64()
 }
 
-/// Decode an unsigned 64-bit Google Polyline ZigZag integer back into a signed delta.
-@inline
+/// Decode an unsigned 64-bit Google Polyline ZigZag integer back into a signed delta (branchless).
+@inline(always)
 @overflow(wrap)
 priv fn polyline_zigzag_decode(u: u64) -> i64 {
-    let shifted: u64 = u >> 1u64
-    if (u & 1u64) != 0u64 { (~shifted).to_i64() } else { shifted.to_i64() }
+    ((u >> 1u64) ^ (0u64 - (u & 1u64))).to_i64()
 }
 
-/// Scale a finite coordinate by `factor` using half-away-from-zero rounding (`std.f64.round`).
-@inline
+/// Largest `f64` strictly less than `0.5` (`0.5 - 2^-54`, `0x3FDFFFFFFFFFFFFF`).
+/// For every finite `|s| < 2^52` (all WGS84 coords at precision `1..=11` have `|s| <= 1.8e13`),
+/// `trunc(s + copysign(HALF_MINUS_ULP, s))` is bit-identical to half-away-from-zero `s.round().to_i64()`.
+priv const HALF_MINUS_ULP: f64 = 0.49999999999999994
+
+/// Scale a finite WGS84 coordinate (`|v| <= 180`, `factor <= 10^11`) using exact half-away-from-zero
+/// rounding in a single add + float-to-int truncation.
+@inline(always)
+@overflow(wrap)
 priv fn scale_coord(v: f64, factor_f: f64) -> i64 {
-    (v * factor_f).round().to_i64()
+    let s: f64 = v * factor_f
+    if s >= 0.0 {
+        (s + HALF_MINUS_ULP).to_i64()
+    } else {
+        (s - HALF_MINUS_ULP).to_i64()
+    }
 }
 
-/// Append a single signed delta to `out` in Google Encoded Polyline 5-bit ASCII chunks (`63..=126`).
-@inline
-priv fn encode_delta_into(delta: i64, mut out: std.bytes.Bytes) {
+/// Append a single signed delta into a stack buffer `buf[w..]` using fast-path unrolling for 1..4 bytes.
+/// Caller guarantees at least 10 spare bytes at `buf[w..]`.
+@inline(always)
+@overflow(wrap)
+priv fn encode_delta_buf(delta: i64, mut buf: [u8], mut w: u64)
+    requires w + 10u64 <= buf.len()
+{
     let v: u64 = polyline_zigzag_encode(delta)
+    if v < 0x20u64 {
+        buf[w] = (v + 63u64).to_u8()
+        w += 1u64
+        return
+    }
+    if v < 0x400u64 {
+        buf[w] = ((v & 0x1fu64) + 95u64).to_u8()
+        buf[w + 1u64] = ((v >> 5u64) + 63u64).to_u8()
+        w += 2u64
+        return
+    }
+    if v < 0x8000u64 {
+        buf[w] = ((v & 0x1fu64) + 95u64).to_u8()
+        buf[w + 1u64] = (((v >> 5u64) & 0x1fu64) + 95u64).to_u8()
+        buf[w + 2u64] = ((v >> 10u64) + 63u64).to_u8()
+        w += 3u64
+        return
+    }
+    if v < 0x10_0000u64 {
+        buf[w] = ((v & 0x1fu64) + 95u64).to_u8()
+        buf[w + 1u64] = (((v >> 5u64) & 0x1fu64) + 95u64).to_u8()
+        buf[w + 2u64] = (((v >> 10u64) & 0x1fu64) + 95u64).to_u8()
+        buf[w + 3u64] = ((v >> 15u64) + 63u64).to_u8()
+        w += 4u64
+        return
+    }
     while v >= 0x20u64 {
-        let ch: u8 = ((0x20u64 | (v & 0x1fu64)) + 63u64).to_u8()
-        out.push_byte(ch)
+        buf[w] = ((v & 0x1fu64) + 95u64).to_u8()
+        w += 1u64
         v = v >> 5u64
     }
-    out.push_byte((v + 63u64).to_u8())
+    buf[w] = (v + 63u64).to_u8()
+    w += 1u64
 }
 
-/// Decode one signed delta starting at `pos`, strictly enforcing bytes in `63..=126`,
-/// termination (no trailing continuation bit `0x20`), and 64-bit varint width.
-@inline
-priv fn decode_next_delta(bytes: [u8], mut pos: u64) -> i64 fails { PolylineError } {
+/// Cold slow path for deltas spanning `>= 5` bytes, near the end of `bytes`, or malformed inputs.
+@cold
+@overflow(wrap)
+priv fn decode_next_delta_slow(bytes: [u8], mut pos: u64) -> i64 fails { PolylineError } {
     let start: u64 = pos
     let result: u64 = 0u64
     let shift: u64 = 0u64
@@ -89,10 +130,11 @@ priv fn decode_next_delta(bytes: [u8], mut pos: u64) -> i64 fails { PolylineErro
 
     while pos < n {
         let b: u8 = bytes[pos]
-        if b < POLYLINE_MIN_BYTE || b > POLYLINE_MAX_BYTE {
+        let chunk_u8: u8 = b - POLYLINE_MIN_BYTE
+        if chunk_u8 > 63u8 {
             fail PolylineError.InvalidByte { byte: b, idx: pos }
         }
-        let chunk: u64 = (b - POLYLINE_MIN_BYTE).to_u64()
+        let chunk: u64 = chunk_u8.to_u64()
         let has_more: bool = (chunk & 0x20u64) != 0u64
         let low5: u64 = chunk & 0x1fu64
         if shift >= 60u64 {
@@ -115,49 +157,120 @@ priv fn decode_next_delta(bytes: [u8], mut pos: u64) -> i64 fails { PolylineErro
     polyline_zigzag_decode(result)
 }
 
+/// Decode one signed delta starting at `pos` with a single-bounds-check inline fast path for
+/// 1..=4-byte deltas (`|delta| <= 524,287`), delegating long/tail/error cases to `decode_next_delta_slow`.
+@inline(always)
+@overflow(wrap)
+priv fn decode_next_delta(bytes: [u8], mut pos: u64) -> i64 fails { PolylineError } {
+    let p: u64 = pos
+    if p + 4u64 <= bytes.len() {
+        let c0: u8 = bytes[p] - 63u8
+        if c0 < 32u8 {
+            pos = p + 1u64
+            return polyline_zigzag_decode(c0.to_u64())
+        }
+        if c0 <= 63u8 {
+            let c1: u8 = bytes[p + 1u64] - 63u8
+            if c1 < 32u8 {
+                pos = p + 2u64
+                return polyline_zigzag_decode((c0 & 31u8).to_u64() | (c1.to_u64() << 5u64))
+            }
+            if c1 <= 63u8 {
+                let c2: u8 = bytes[p + 2u64] - 63u8
+                if c2 < 32u8 {
+                    pos = p + 3u64
+                    let u: u64 = (c0 & 31u8).to_u64()
+                        | ((c1 & 31u8).to_u64() << 5u64)
+                        | (c2.to_u64() << 10u64)
+                    return polyline_zigzag_decode(u)
+                }
+                if c2 <= 63u8 {
+                    let c3: u8 = bytes[p + 3u64] - 63u8
+                    if c3 < 32u8 {
+                        pos = p + 4u64
+                        let u: u64 = (c0 & 31u8).to_u64()
+                            | ((c1 & 31u8).to_u64() << 5u64)
+                            | ((c2 & 31u8).to_u64() << 10u64)
+                            | (c3.to_u64() << 15u64)
+                        return polyline_zigzag_decode(u)
+                    }
+                }
+            }
+        }
+    }
+    decode_next_delta_slow(bytes, mut pos)?
+}
+
 /// Encode `coords` into a Google Encoded Polyline string with `precision` decimal places (`1..=11`).
 /// Rejects `NaN`, `±Inf`, out-of-range latitude/longitude, and invalid precision.
+@overflow(wrap)
 pub fn encode_polyline(coords: [Coord], precision: u32) -> str fails { PolylineError } {
     let factor: i64 = pow10_i64(precision)?
-    let factor_f: f64 = factor.to_f64()
     let n: u64 = coords.len()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 10u64)
+    if n == 0u64 {
+        return ""
+    }
+    let factor_f: f64 = factor.to_f64()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 8u64 + 16u64)
+    let buf: [u8; 512] = [0u8; 512]
+    let w: u64 = 0u64
     let prev_lat: i64 = 0i64
     let prev_lon: i64 = 0i64
 
-    for i in 0u64..n {
-        let c: Coord = coords[i]
-        if !c.lat.is_finite() || c.lat < -90.0 || c.lat > 90.0 {
-            fail PolylineError.InvalidLatitude { lat: c.lat, idx: i }
+    let i: u64 = 0u64
+    while i < n {
+        if w >= 488u64 {
+            out.push_bytes(buf[0u64..w])
+            w = 0u64
         }
-        if !c.lon.is_finite() || c.lon < -180.0 || c.lon > 180.0 {
+        let c: Coord = coords[i]
+        if !(c.lat >= -90.0 && c.lat <= 90.0 && c.lon >= -180.0 && c.lon <= 180.0) {
+            if !(c.lat >= -90.0 && c.lat <= 90.0) {
+                fail PolylineError.InvalidLatitude { lat: c.lat, idx: i }
+            }
             fail PolylineError.InvalidLongitude { lon: c.lon, idx: i }
         }
         let slat: i64 = scale_coord(c.lat, factor_f)
         let slon: i64 = scale_coord(c.lon, factor_f)
-        let dlat: i64 = slat.checked_sub(prev_lat) catch {
-            std.Overflow {} => fail PolylineError.CoordOverflow { idx: i },
-        }
-        let dlon: i64 = slon.checked_sub(prev_lon) catch {
-            std.Overflow {} => fail PolylineError.CoordOverflow { idx: i },
-        }
-        encode_delta_into(dlat, mut out)
-        encode_delta_into(dlon, mut out)
+        // For precision <= 11, |slat| <= 9e12 and |slon| <= 1.8e13, so differences cannot overflow i64.
+        encode_delta_buf(slat - prev_lat, mut buf, mut w)
+        encode_delta_buf(slon - prev_lon, mut buf, mut w)
         prev_lat = slat
         prev_lon = slon
+        i += 1u64
     }
 
-    out.to_str() catch {
+    if w > 0u64 {
+        if out.is_empty() && w <= 64u64 {
+            return std.bytes.to_str_ascii(buf[0u64..w]) catch {
+                std.Malformed { .. } => fail PolylineError.InvalidByte { byte: 0u8, idx: 0u64 },
+            }
+        }
+        out.push_bytes(buf[0u64..w])
+    }
+
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed { .. } => fail PolylineError.InvalidByte { byte: 0u8, idx: 0u64 },
     }
 }
 
+/// Cold overflow-safe checked addition fallback when `|delta| > 4e18`.
+@cold
+priv fn add_scaled_checked(acc: i64, delta: i64, idx: u64) -> i64 fails { PolylineError } {
+    acc.checked_add(delta) catch {
+        std.Overflow {} => fail PolylineError.CoordOverflow { idx },
+    }
+}
+
 /// Validate a Google Encoded Polyline byte slice and return its coordinate count with zero heap allocations.
+@overflow(wrap)
 pub fn count_polyline_coords_bytes(bytes: [u8], precision: u32) -> u64 fails { PolylineError } {
     let factor: i64 = pow10_i64(precision)?
     let factor_f: f64 = factor.to_f64()
     let max_lat_s: i64 = 90i64 * factor
     let max_lon_s: i64 = 180i64 * factor
+    let lat_span: u64 = (max_lat_s * 2i64).to_u64()
+    let lon_span: u64 = (max_lon_s * 2i64).to_u64()
     let scaled_lat: i64 = 0i64
     let scaled_lon: i64 = 0i64
     let pos: u64 = 0u64
@@ -167,10 +280,12 @@ pub fn count_polyline_coords_bytes(bytes: [u8], precision: u32) -> u64 fails { P
     while pos < n {
         let lat_start: u64 = pos
         let dlat: i64 = decode_next_delta(bytes, mut pos)?
-        scaled_lat = scaled_lat.checked_add(dlat) catch {
-            std.Overflow {} => fail PolylineError.CoordOverflow { idx: lat_start },
+        if (dlat + 4_000_000_000_000_000_000i64).to_u64() <= 8_000_000_000_000_000_000u64 {
+            scaled_lat = scaled_lat + dlat
+        } else {
+            scaled_lat = add_scaled_checked(scaled_lat, dlat, lat_start)?
         }
-        if scaled_lat < -max_lat_s || scaled_lat > max_lat_s {
+        if (scaled_lat + max_lat_s).to_u64() > lat_span {
             fail PolylineError.InvalidLatitude { lat: scaled_lat.to_f64() / factor_f, idx: lat_start }
         }
 
@@ -179,10 +294,12 @@ pub fn count_polyline_coords_bytes(bytes: [u8], precision: u32) -> u64 fails { P
         }
         let lon_start: u64 = pos
         let dlon: i64 = decode_next_delta(bytes, mut pos)?
-        scaled_lon = scaled_lon.checked_add(dlon) catch {
-            std.Overflow {} => fail PolylineError.CoordOverflow { idx: lon_start },
+        if (dlon + 4_000_000_000_000_000_000i64).to_u64() <= 8_000_000_000_000_000_000u64 {
+            scaled_lon = scaled_lon + dlon
+        } else {
+            scaled_lon = add_scaled_checked(scaled_lon, dlon, lon_start)?
         }
-        if scaled_lon < -max_lon_s || scaled_lon > max_lon_s {
+        if (scaled_lon + max_lon_s).to_u64() > lon_span {
             fail PolylineError.InvalidLongitude { lon: scaled_lon.to_f64() / factor_f, idx: lon_start }
         }
         count += 1u64
@@ -215,43 +332,176 @@ pub fn is_valid_polyline(encoded: str, precision: u32) -> bool {
 }
 
 /// Decode a Google Encoded Polyline byte slice at `precision` (`1..=11`) into `Vec<Coord>`.
+@overflow(wrap)
 pub fn decode_polyline_bytes(bytes: [u8], precision: u32) -> Vec<Coord> fails { PolylineError } {
     let factor: i64 = pow10_i64(precision)?
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return Vec.new<Coord>()
+    }
     let factor_f: f64 = factor.to_f64()
     let max_lat_s: i64 = 90i64 * factor
     let max_lon_s: i64 = 180i64 * factor
+    let lat_span: u64 = (max_lat_s * 2i64).to_u64()
+    let lon_span: u64 = (max_lon_s * 2i64).to_u64()
     let scaled_lat: i64 = 0i64
     let scaled_lon: i64 = 0i64
     let pos: u64 = 0u64
-    let n: u64 = bytes.len()
-    let est: u64 = if n == 0u64 { 0u64 } else { n / 8u64 + 1u64 }
+    let est: u64 = (n >> 2u64) + 1u64
     let coords: Vec<Coord> = Vec.with_capacity<Coord>(est)
 
-    while pos < n {
+    // Hot path: at least 8 bytes remain so both lat (1..=4B) and lon (1..=4B) can be decoded
+    // with a single outer bounds check and zero i64 overflow checks on fast-path deltas.
+    while pos + 8u64 <= n {
         let lat_start: u64 = pos
-        let dlat: i64 = decode_next_delta(bytes, mut pos)?
-        scaled_lat = scaled_lat.checked_add(dlat) catch {
-            std.Overflow {} => fail PolylineError.CoordOverflow { idx: lat_start },
+        let c0: u8 = bytes[pos] - 63u8
+        if c0 < 32u8 {
+            pos = lat_start + 1u64
+            scaled_lat = scaled_lat + polyline_zigzag_decode(c0.to_u64())
+        } else if c0 <= 63u8 {
+            let c1: u8 = bytes[lat_start + 1u64] - 63u8
+            if c1 < 32u8 {
+                pos = lat_start + 2u64
+                scaled_lat = scaled_lat + polyline_zigzag_decode((c0 & 31u8).to_u64() | (c1.to_u64() << 5u64))
+            } else if c1 <= 63u8 {
+                let c2: u8 = bytes[lat_start + 2u64] - 63u8
+                if c2 < 32u8 {
+                    pos = lat_start + 3u64
+                    scaled_lat = scaled_lat + polyline_zigzag_decode(
+                        (c0 & 31u8).to_u64() | ((c1 & 31u8).to_u64() << 5u64) | (c2.to_u64() << 10u64),
+                    )
+                } else if c2 <= 63u8 {
+                    let c3: u8 = bytes[lat_start + 3u64] - 63u8
+                    if c3 < 32u8 {
+                        pos = lat_start + 4u64
+                        scaled_lat = scaled_lat + polyline_zigzag_decode(
+                            (c0 & 31u8).to_u64()
+                                | ((c1 & 31u8).to_u64() << 5u64)
+                                | ((c2 & 31u8).to_u64() << 10u64)
+                                | (c3.to_u64() << 15u64),
+                        )
+                    } else {
+                        let dlat: i64 = decode_next_delta_slow(bytes, mut pos)?
+                        if (dlat + 4_000_000_000_000_000_000i64).to_u64() <= 8_000_000_000_000_000_000u64 {
+                            scaled_lat = scaled_lat + dlat
+                        } else {
+                            scaled_lat = add_scaled_checked(scaled_lat, dlat, lat_start)?
+                        }
+                    }
+                } else {
+                    let dlat: i64 = decode_next_delta_slow(bytes, mut pos)?
+                    scaled_lat = add_scaled_checked(scaled_lat, dlat, lat_start)?
+                }
+            } else {
+                let dlat: i64 = decode_next_delta_slow(bytes, mut pos)?
+                scaled_lat = add_scaled_checked(scaled_lat, dlat, lat_start)?
+            }
+        } else {
+            fail PolylineError.InvalidByte { byte: bytes[lat_start], idx: lat_start }
         }
-        let lat: f64 = scaled_lat.to_f64() / factor_f
-        if scaled_lat < -max_lat_s || scaled_lat > max_lat_s {
-            fail PolylineError.InvalidLatitude { lat, idx: lat_start }
+        if (scaled_lat + max_lat_s).to_u64() > lat_span {
+            fail PolylineError.InvalidLatitude { lat: scaled_lat.to_f64() / factor_f, idx: lat_start }
         }
 
         if pos >= n {
             fail PolylineError.MissingLongitude { idx: lat_start }
         }
         let lon_start: u64 = pos
-        let dlon: i64 = decode_next_delta(bytes, mut pos)?
-        scaled_lon = scaled_lon.checked_add(dlon) catch {
-            std.Overflow {} => fail PolylineError.CoordOverflow { idx: lon_start },
+        if lon_start + 4u64 <= n {
+            let l0: u8 = bytes[lon_start] - 63u8
+            if l0 < 32u8 {
+                pos = lon_start + 1u64
+                scaled_lon = scaled_lon + polyline_zigzag_decode(l0.to_u64())
+            } else if l0 <= 63u8 {
+                let l1: u8 = bytes[lon_start + 1u64] - 63u8
+                if l1 < 32u8 {
+                    pos = lon_start + 2u64
+                    scaled_lon = scaled_lon + polyline_zigzag_decode((l0 & 31u8).to_u64() | (l1.to_u64() << 5u64))
+                } else if l1 <= 63u8 {
+                    let l2: u8 = bytes[lon_start + 2u64] - 63u8
+                    if l2 < 32u8 {
+                        pos = lon_start + 3u64
+                        scaled_lon = scaled_lon + polyline_zigzag_decode(
+                            (l0 & 31u8).to_u64() | ((l1 & 31u8).to_u64() << 5u64) | (l2.to_u64() << 10u64),
+                        )
+                    } else if l2 <= 63u8 {
+                        let l3: u8 = bytes[lon_start + 3u64] - 63u8
+                        if l3 < 32u8 {
+                            pos = lon_start + 4u64
+                            scaled_lon = scaled_lon + polyline_zigzag_decode(
+                                (l0 & 31u8).to_u64()
+                                    | ((l1 & 31u8).to_u64() << 5u64)
+                                    | ((l2 & 31u8).to_u64() << 10u64)
+                                    | (l3.to_u64() << 15u64),
+                            )
+                        } else {
+                            let dlon: i64 = decode_next_delta_slow(bytes, mut pos)?
+                            if (dlon + 4_000_000_000_000_000_000i64).to_u64() <= 8_000_000_000_000_000_000u64 {
+                                scaled_lon = scaled_lon + dlon
+                            } else {
+                                scaled_lon = add_scaled_checked(scaled_lon, dlon, lon_start)?
+                            }
+                        }
+                    } else {
+                        let dlon: i64 = decode_next_delta_slow(bytes, mut pos)?
+                        scaled_lon = add_scaled_checked(scaled_lon, dlon, lon_start)?
+                    }
+                } else {
+                    let dlon: i64 = decode_next_delta_slow(bytes, mut pos)?
+                    scaled_lon = add_scaled_checked(scaled_lon, dlon, lon_start)?
+                }
+            } else {
+                fail PolylineError.InvalidByte { byte: bytes[lon_start], idx: lon_start }
+            }
+        } else {
+            let dlon: i64 = decode_next_delta_slow(bytes, mut pos)?
+            if (dlon + 4_000_000_000_000_000_000i64).to_u64() <= 8_000_000_000_000_000_000u64 {
+                scaled_lon = scaled_lon + dlon
+            } else {
+                scaled_lon = add_scaled_checked(scaled_lon, dlon, lon_start)?
+            }
         }
-        let lon: f64 = scaled_lon.to_f64() / factor_f
-        if scaled_lon < -max_lon_s || scaled_lon > max_lon_s {
-            fail PolylineError.InvalidLongitude { lon, idx: lon_start }
+        if (scaled_lon + max_lon_s).to_u64() > lon_span {
+            fail PolylineError.InvalidLongitude { lon: scaled_lon.to_f64() / factor_f, idx: lon_start }
         }
 
-        coords.push(Coord { lat, lon })
+        coords.push(Coord {
+            lat: scaled_lat.to_f64() / factor_f,
+            lon: scaled_lon.to_f64() / factor_f,
+        })
+    }
+
+    // Tail loop for the last < 8 bytes
+    while pos < n {
+        let lat_start: u64 = pos
+        let dlat: i64 = decode_next_delta_slow(bytes, mut pos)?
+        if (dlat + 4_000_000_000_000_000_000i64).to_u64() <= 8_000_000_000_000_000_000u64 {
+            scaled_lat = scaled_lat + dlat
+        } else {
+            scaled_lat = add_scaled_checked(scaled_lat, dlat, lat_start)?
+        }
+        if (scaled_lat + max_lat_s).to_u64() > lat_span {
+            fail PolylineError.InvalidLatitude { lat: scaled_lat.to_f64() / factor_f, idx: lat_start }
+        }
+
+        if pos >= n {
+            fail PolylineError.MissingLongitude { idx: lat_start }
+        }
+        let lon_start: u64 = pos
+        let dlon: i64 = decode_next_delta_slow(bytes, mut pos)?
+        if (dlon + 4_000_000_000_000_000_000i64).to_u64() <= 8_000_000_000_000_000_000u64 {
+            scaled_lon = scaled_lon + dlon
+        } else {
+            scaled_lon = add_scaled_checked(scaled_lon, dlon, lon_start)?
+        }
+        if (scaled_lon + max_lon_s).to_u64() > lon_span {
+            fail PolylineError.InvalidLongitude { lon: scaled_lon.to_f64() / factor_f, idx: lon_start }
+        }
+
+        coords.push(Coord {
+            lat: scaled_lat.to_f64() / factor_f,
+            lon: scaled_lon.to_f64() / factor_f,
+        })
     }
 
     coords
