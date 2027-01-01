@@ -1,0 +1,26 @@
+# mvt-polyline (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Mapbox Vector Tiles v2.1 (MVT) codec, Google Encoded Polyline 5/6, and Slippy Map XYZ/Quadkey/Mercator math
+
+- Version: v0.2.0
+- Package name: mvt_polyline
+- Install: `blood pkg add github:Blood-Libs/mvt-polyline@v0.2.0 --name mvt_polyline`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Geospatial & Geometry
+- Repository: https://github.com/Blood-Libs/mvt-polyline
+- Docs: https://blood-libs.github.io/mvt-polyline/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.260 ms vs Rust 0.357 ms (1.37x Rust/Blood)
+- WASM32: Blood 0.336 ms vs Rust 0.477 ms
+- Native ELF: Blood 152.7 KiB vs Rust 301.2 KiB (-49%)
+- Peak RSS: Blood 1660 KiB vs Rust 2004 KiB (-17%)
+
+## Modules (5 source files, 4080 LOC, 50 pub fn)
+- `error.blood` (194 LOC, 0 pub fn, 13 pub types)
+- `mvt.blood` (940 LOC, 7 pub fn, 6 pub types)
+- `mvt_geom.blood` (602 LOC, 12 pub fn, 8 pub types)
+- `polyline.blood` (555 LOC, 13 pub fn, 4 pub types)
+- `tile.blood` (505 LOC, 18 pub fn, 7 pub types)
