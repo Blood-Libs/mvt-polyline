@@ -24,3 +24,6 @@
 - `mvt_geom.blood` (602 LOC, 12 pub fn, 8 pub types)
 - `polyline.blood` (555 LOC, 13 pub fn, 4 pub types)
 - `tile.blood` (505 LOC, 18 pub fn, 7 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
